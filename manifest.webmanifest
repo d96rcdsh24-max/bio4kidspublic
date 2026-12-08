@@ -1,0 +1,39 @@
+{
+ "name": "Sentieri della Natura",
+ "short_name": "Sentieri",
+ "lang": "it",
+ "dir": "ltr",
+ "description": "Gioco educativo per bambini: scopri le classi degli animali, guardali in 3D e costruisci i sentieri della natura.",
+ "id": "./",
+ "start_url": "./",
+ "scope": "./",
+ "display": "standalone",
+ "orientation": "any",
+ "background_color": "#E6F1EA",
+ "theme_color": "#2E8F60",
+ "categories": [
+  "education",
+  "kids",
+  "games"
+ ],
+ "icons": [
+  {
+   "src": "icons/icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "icons/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "icons/maskable-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "maskable"
+  }
+ ]
+}

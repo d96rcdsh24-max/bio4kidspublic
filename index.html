@@ -1,0 +1,942 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Gioco educativo per bambini: scopri le classi degli animali, guardali in 3D e costruisci i sentieri della natura.">
+<meta name="theme-color" content="#2E8F60">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/favicon.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Sentieri">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<script src="config.js"></script>
+<style>
+/* Installed app: keep content clear of the notch and the home bar. */
+.app{padding-top:max(12px,env(safe-area-inset-top,0px));padding-bottom:max(40px,env(safe-area-inset-bottom,0px))}
+.offline-badge{font-size:.85rem}
+</style>
+<title>Sentieri della Natura</title>
+<link rel="stylesheet" href="fonts/fonts.css">
+<script type="importmap">{"imports":{"three":"./lib/three/three.module.js","three/addons/":"./lib/three/addons/"}}</script>
+<script type="module">
+import * as THREE from "three";
+import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js";
+import {OrbitControls} from "three/addons/controls/OrbitControls.js";
+import {RoomEnvironment} from "three/addons/environments/RoomEnvironment.js";
+/* Models ship as {"glb": base64}. They are decoded in memory and textures are decoded with createImageBitmap,
+   so loading never asks the network for data: or blob: URLs. */
+const bufCache=new Map();
+async function getGlb(url){
+  if(bufCache.has(url))return bufCache.get(url);
+  const p=fetch(url).then(r=>{if(!r.ok)throw new Error("http "+r.status);return r.arrayBuffer()});
+  bufCache.set(url,p);p.catch(()=>bufCache.delete(url));return p;
+}
+function imagePlugin(parser){
+  parser.loadImageSource=function(sourceIndex){
+    if(this.sourceCache[sourceIndex]!==undefined)return this.sourceCache[sourceIndex].then(t=>t.clone());
+    const def=this.json.images[sourceIndex];
+    const pr=this.getDependency("bufferView",def.bufferView).then(bv=>createImageBitmap(new Blob([bv],{type:def.mimeType}),{imageOrientation:"none",premultiplyAlpha:"none",colorSpaceConversion:"none"}))
+      .then(bmp=>{const t=new THREE.Texture(bmp);t.needsUpdate=true;t.userData.mimeType=def.mimeType;return t});
+    this.sourceCache[sourceIndex]=pr;return pr;
+  };
+  return {name:"inline_images"};
+}
+let renderer=null,pmrem=null,envTex=null;
+function getRenderer(){
+  if(renderer)return renderer;
+  renderer=new THREE.WebGLRenderer({antialias:true,alpha:true,powerPreference:"high-performance"});
+  renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));
+  renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
+  renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  pmrem=new THREE.PMREMGenerator(renderer);envTex=pmrem.fromScene(new RoomEnvironment(),0.04).texture;
+  return renderer;
+}
+let current=null;
+function unmount(){
+  if(!current)return;const c=current;current=null;
+  cancelAnimationFrame(c.raf);c.ro.disconnect();c.controls.dispose();
+  c.scene.traverse(o=>{if(o.isMesh){o.geometry.dispose();[].concat(o.material).forEach(m=>{for(const k in m){const v=m[k];if(v&&v.isTexture)v.dispose()}m.dispose()})}});
+  if(renderer&&renderer.domElement.parentNode)renderer.domElement.remove();
+}
+async function mount(host,url,{auto=true,onLoad,onError}={}){
+  unmount();
+  let r;try{r=getRenderer()}catch(e){onError&&onError(e);return}
+  const scene=new THREE.Scene();scene.environment=envTex;
+  scene.add(new THREE.HemisphereLight(0xffffff,0x8a7a60,0.6));
+  const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(3,6,4);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);sun.shadow.radius=6;
+  Object.assign(sun.shadow.camera,{left:-3,right:3,top:3,bottom:-3,near:.5,far:20});scene.add(sun);
+  const camera=new THREE.PerspectiveCamera(35,1,0.01,100);
+  const controls=new OrbitControls(camera,r.domElement);
+  controls.enableDamping=true;controls.enablePan=false;controls.autoRotate=auto;controls.autoRotateSpeed=2.2;controls.minDistance=1.4;controls.maxDistance=9;
+  let resume=null;controls.addEventListener("start",()=>{controls.autoRotate=false;clearTimeout(resume)});
+  controls.addEventListener("end",()=>{if(auto)resume=setTimeout(()=>{controls.autoRotate=true},3500)});
+  host.appendChild(r.domElement);r.domElement.style.cssText="display:block;width:100%;height:100%;touch-action:none;cursor:grab";
+  const fit=()=>{const w=host.clientWidth||300,h=host.clientHeight||300;r.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix()};
+  const ro=new ResizeObserver(fit);ro.observe(host);fit();
+  const me={scene,controls,ro,raf:0};current=me;
+  const tick=()=>{if(current!==me)return;controls.update();r.render(scene,camera);me.raf=requestAnimationFrame(tick)};tick();
+  try{
+    const buf=await getGlb(url);if(current!==me)return;
+    const loader=new GLTFLoader();loader.register(imagePlugin);
+    const gltf=await loader.parseAsync(buf,"");if(current!==me)return;
+    const m=gltf.scene;
+    m.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=false;if(o.material)[].concat(o.material).forEach(mt=>{mt.side=THREE.DoubleSide})}});
+    m.updateMatrixWorld(true);
+    let box=new THREE.Box3().setFromObject(m,true);const size=box.getSize(new THREE.Vector3());const s=2.5/Math.max(size.x,size.y,size.z);
+    m.scale.multiplyScalar(s);m.updateMatrixWorld(true);box=new THREE.Box3().setFromObject(m,true);const c=box.getCenter(new THREE.Vector3());
+    m.position.sub(c);m.updateMatrixWorld(true);box=new THREE.Box3().setFromObject(m,true);
+    scene.add(m);
+    const ground=new THREE.Mesh(new THREE.PlaneGeometry(10,10),new THREE.ShadowMaterial({opacity:.22}));ground.rotation.x=-Math.PI/2;ground.position.y=box.min.y-0.001;ground.receiveShadow=true;scene.add(ground);
+    const d=5.2;camera.position.set(Math.sin(.6)*d,1.5,Math.cos(.6)*d);controls.target.set(0,0,0);controls.update();
+    onLoad&&onLoad();
+  }catch(e){console.warn("3D",e);onError&&onError(e)}
+}
+window.Viewer3D={mount,unmount};
+window.dispatchEvent(new Event("viewer3d-ready"));
+</script>
+<style>
+/* Layout: one-screen field-guide app. Top bar, then one stage at a time: tree map, trail, album, ranking, parents. Big photo cards and a 3D viewer sheet. */
+:root{
+  --bg:#E6F1EA; --paper:#FFFFFF; --ink:#16362D; --ink-soft:#4E6C62; --line:#C3DACF;
+  --leaf:#2E8F60; --sun:#FFC233; --sun-ink:#4D3400; --coral:#D9503B; --stage:#F4F9F6;
+  --shadow:0 4px 0 rgba(22,54,45,.16); --lift:0 12px 30px rgba(22,54,45,.18);
+  --f-display:"Baloo 2","Nunito",ui-rounded,system-ui,sans-serif;
+  --f-body:"Nunito",ui-rounded,system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0E1D19; --paper:#17302A; --ink:#E5F3ED; --ink-soft:#A6C4B9; --line:#2B4840;
+  --leaf:#4CC48A; --sun:#FFCB4D; --sun-ink:#3A2700; --coral:#FF7A63; --stage:#122722;
+  --shadow:0 4px 0 rgba(0,0,0,.45); --lift:0 12px 30px rgba(0,0,0,.5); color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0E1D19; --paper:#17302A; --ink:#E5F3ED; --ink-soft:#A6C4B9; --line:#2B4840;
+  --leaf:#4CC48A; --sun:#FFCB4D; --sun-ink:#3A2700; --coral:#FF7A63; --stage:#122722;
+  --shadow:0 4px 0 rgba(0,0,0,.45); --lift:0 12px 30px rgba(0,0,0,.5); color-scheme:dark}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:17px;line-height:1.45;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+*{box-sizing:border-box}
+button{font:inherit;color:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+h1,h2,h3{font-family:var(--f-display);line-height:1.1;margin:0;text-wrap:balance}
+.app{max-width:1000px;margin:0 auto;padding-block:12px 40px;display:flex;flex-direction:column;gap:14px}
+
+.top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto;min-width:0}
+.brand h1{font-size:1.55rem;font-weight:800;letter-spacing:-.01em}
+.brand .mark{width:42px;height:42px;border-radius:14px;background:var(--leaf);display:grid;place-items:center;flex:none}
+.pill{display:inline-flex;align-items:center;gap:6px;background:var(--paper);border:2px solid var(--line);border-radius:999px;padding:6px 12px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pill.score{background:var(--sun);color:var(--sun-ink);border-color:transparent;box-shadow:var(--shadow)}
+.iconbtn{min-width:52px;height:52px;border-radius:16px;border:2px solid var(--line);background:var(--paper);font-size:22px;display:inline-flex;align-items:center;justify-content:center;box-shadow:var(--shadow);padding:0 12px;gap:6px}
+.iconbtn .lbl{font-size:.9rem;font-weight:800}
+.iconbtn[aria-current="page"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.iconbtn:active{transform:translateY(2px);box-shadow:none}
+.me{display:flex;align-items:center;gap:6px;font-weight:800}
+.me .av{font-size:26px}
+@media (max-width:640px){.top{gap:6px}.brand{flex-basis:100%}.brand h1{font-size:1.35rem}#meNick{display:none}.me{margin-right:auto}.iconbtn{min-width:48px;height:48px;padding:0 10px}.iconbtn .lbl{display:none}}
+
+.card{background:var(--paper);border:2px solid var(--line);border-radius:22px;padding:16px}
+.muted{color:var(--ink-soft)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.btn{border:0;border-radius:16px;padding:12px 18px;font-weight:800;font-size:1.05rem;background:var(--leaf);color:#fff;box-shadow:var(--shadow);min-height:52px}
+.btn.alt{background:var(--paper);color:var(--ink);border:2px solid var(--line)}
+.btn.sun{background:var(--sun);color:var(--sun-ink)}
+.btn.danger{background:var(--coral)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn:active:not(:disabled){transform:translateY(2px);box-shadow:none}
+
+/* map */
+.mapwrap{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:14px;align-items:start}
+@media (max-width:760px){.mapwrap{grid-template-columns:minmax(0,1fr)}}
+.tree svg{width:100%;height:auto;display:block}
+.tree .fam{cursor:pointer}
+.treefacts{margin:0 0 10px;padding-left:1.2em;display:grid;gap:4px}
+.tree .fam:focus{outline:none}
+.tree .fam:focus-visible .ring,.tree .fam:hover .ring{stroke:var(--sun);stroke-width:7}
+.tree text{fill:var(--ink);font-family:var(--f-display);font-weight:800}
+.tree .lbl,.tree .small{paint-order:stroke;stroke:var(--paper);stroke-width:5px;stroke-linejoin:round}
+.tree .lbl{font-size:15px}
+.tree .small{font-size:12px;fill:var(--ink-soft);font-family:var(--f-body);font-weight:700}
+.legend h2{font-size:1.4rem;margin-bottom:6px}
+.legend p{margin:0 0 12px}
+.famlist{display:grid;gap:8px}
+.famrow{display:flex;align-items:center;gap:12px;padding:8px 12px 8px 8px;border-radius:18px;border:2px solid var(--line);background:var(--stage);text-align:left;width:100%}
+.famrow img{width:56px;height:56px;border-radius:14px;object-fit:cover;flex:none;background:var(--line)}
+.famrow b{font-family:var(--f-display);font-size:1.15rem;display:block;line-height:1.1}
+.famrow .t{font-size:.85rem;color:var(--ink-soft);display:block}
+.famrow .st{margin-left:auto;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums}
+.stars{color:#E3A000;letter-spacing:1px}
+
+/* trail */
+.trailhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.trailhead h2{font-size:1.6rem}
+.trailhead .tt{flex:1 1 230px;min-width:0}
+.trailhead .sub{font-size:.95rem;color:var(--ink-soft);max-width:60ch}
+.scene{border-radius:24px;overflow:hidden;border:2px solid var(--line);position:relative;background:var(--stage)}
+.scene svg{display:block;width:100%;height:auto}
+.scene .nm{font:800 17px var(--f-display);fill:#16362D;paint-order:stroke;stroke:#fff;stroke-width:5px;stroke-linejoin:round}
+@media (max-width:560px){.scene .nm{font-size:23px}}
+.seg{fill:none;stroke-linecap:round}
+.seg.todo{stroke:rgba(255,255,255,.8);stroke-width:7;stroke-dasharray:2 16}
+.seg.done{stroke-width:12}
+.seg.grow{stroke-dasharray:100;animation:grow 1s ease-out both}
+@keyframes grow{from{stroke-dashoffset:100}to{stroke-dashoffset:0}}
+.pop{animation:pop .55s cubic-bezier(.3,1.6,.5,1) both;transform-box:fill-box;transform-origin:center}
+@keyframes pop{from{transform:scale(.2);opacity:0}to{transform:scale(1);opacity:1}}
+.stone{cursor:pointer}
+
+.ask{display:flex;flex-direction:column;gap:14px}
+.askq{display:flex;align-items:flex-start;gap:10px}
+.askq h3{font-size:1.5rem;font-weight:800;flex:1;min-width:0}
+.speak{flex:none}
+.speak.on{background:var(--sun);color:var(--sun-ink);border-color:transparent}
+.choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:560px){.choices{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.choice{border:3px solid var(--line);background:var(--paper);border-radius:22px;padding:8px;display:flex;flex-direction:column;align-items:stretch;gap:6px;box-shadow:var(--shadow);text-align:center;min-width:0}
+.choice img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:15px;display:block;background:var(--line)}
+.choice .cap{font-weight:800;font-size:1.05rem;padding:2px 4px 4px}
+.choice.txt{padding:14px 10px;justify-content:center;min-height:120px}
+.choice .big{font-size:52px;line-height:1}
+.choice:hover{border-color:var(--sun)}
+.choice.right{border-color:var(--leaf);background:color-mix(in srgb,var(--leaf) 16%,var(--paper))}
+.choice.wrong{border-color:var(--coral);animation:shake .4s;opacity:.75}
+.choice:disabled{cursor:default}
+@keyframes shake{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+.feedback{border-radius:18px;padding:12px 14px;font-weight:700;display:flex;gap:10px;align-items:flex-start}
+.feedback.ok{background:color-mix(in srgb,var(--leaf) 18%,var(--paper));border:2px solid var(--leaf)}
+.feedback.no{background:color-mix(in srgb,var(--coral) 14%,var(--paper));border:2px solid var(--coral)}
+.feedback .fx{font-size:28px;line-height:1}
+.feedback p{margin:0}
+
+/* observe & card */
+.observe{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;align-items:stretch}
+@media (max-width:760px){.observe{grid-template-columns:minmax(0,1fr)}}
+.viewer{position:relative;aspect-ratio:4/3;max-height:70vh;width:100%;border-radius:20px;overflow:hidden;background:radial-gradient(120% 90% at 50% 30%,color-mix(in srgb,var(--paper) 70%,var(--fam,#2E8F60) 30%),var(--stage));border:2px solid var(--line);min-height:280px}
+.viewer .stage3d{position:absolute;inset:0}
+.viewer{display:block}
+.viewer .stage3d canvas{outline:none}
+.viewer img.photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.viewer .hint{position:absolute;left:10px;bottom:10px;background:rgba(0,0,0,.55);color:#fff;border-radius:999px;padding:6px 12px;font-weight:800;font-size:.9rem;pointer-events:none}
+.viewer .tabs3d{position:absolute;right:10px;top:10px;display:flex;gap:6px}
+.viewer .tabs3d button{border:0;border-radius:999px;padding:8px 12px;font-weight:800;background:rgba(255,255,255,.9);color:#16362D;box-shadow:0 2px 6px rgba(0,0,0,.2)}
+.viewer .tabs3d button[aria-pressed="true"]{background:#16362D;color:#fff}
+.viewer .loading{position:absolute;inset:0;display:grid;place-items:center;font-weight:800;color:var(--ink-soft);pointer-events:none}
+.facts{display:flex;flex-direction:column;gap:10px;min-width:0}
+.facts h3{font-size:1.7rem}
+.facts .sci{font-style:italic;color:var(--ink-soft);font-weight:600}
+.chip{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 12px;font-weight:800;font-size:.9rem;color:#fff}
+.factrow{display:grid;grid-template-columns:34px minmax(0,1fr);gap:8px;align-items:start;background:var(--stage);border-radius:14px;padding:8px 10px}
+.factrow span:first-child{font-size:22px;line-height:1.2}
+.factrow b{display:block;font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-soft)}
+.credit{font-size:.75rem;color:var(--ink-soft);overflow-wrap:anywhere}
+
+/* finish */
+.finish{text-align:center;display:flex;flex-direction:column;gap:12px;align-items:center}
+.finish .big-stars{font-size:52px;letter-spacing:6px}
+.finish h2{font-size:2rem}
+.traits{list-style:none;padding:0;margin:0;display:grid;gap:8px;text-align:left;width:100%;max-width:520px}
+.traits li{background:var(--stage);border-radius:14px;padding:10px 12px;font-weight:700;display:flex;gap:10px}
+.chain{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:6px}
+.chain img{width:64px;height:64px;border-radius:50%;object-fit:cover;border:3px solid var(--paper);box-shadow:var(--shadow)}
+.chain i{font-style:normal;color:var(--ink-soft);font-weight:800}
+
+/* album */
+.album h2{font-size:1.6rem}
+.albgroup{display:flex;flex-direction:column;gap:10px}
+.albgroup h3{font-size:1.2rem;display:flex;align-items:center;gap:8px}
+.albgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
+.acard{border:2px solid var(--line);border-radius:18px;background:var(--paper);padding:6px;display:flex;flex-direction:column;gap:4px;text-align:center;box-shadow:var(--shadow);min-width:0}
+.acard img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:13px;display:block;background:var(--line)}
+.acard b{font-size:.95rem;line-height:1.15;padding:2px}
+.acard.locked img{filter:grayscale(1) blur(6px) brightness(.9)}
+.acard.locked b{color:var(--ink-soft)}
+
+/* sheet */
+.sheet{position:fixed;inset:0;z-index:40;background:rgba(10,25,20,.55);display:grid;place-items:center;padding:max(12px,env(safe-area-inset-top,0px)) max(12px,env(safe-area-inset-right,0px)) max(12px,env(safe-area-inset-bottom,0px)) max(12px,env(safe-area-inset-left,0px))}
+.sheet .panel{background:var(--paper);border-radius:24px;max-width:980px;width:100%;max-height:100%;overflow:auto;padding:16px;box-shadow:var(--lift);display:flex;flex-direction:column;gap:12px}
+.sheet .close{align-self:flex-end}
+
+/* board */
+.board h2{font-size:1.6rem}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+.tab{border:2px solid var(--line);background:var(--paper);border-radius:999px;padding:8px 14px;font-weight:800}
+.tab[aria-selected="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.rank{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.rank li{display:grid;grid-template-columns:44px 44px minmax(0,1fr) auto;align-items:center;gap:8px;padding:10px 12px;border-radius:18px;background:var(--stage);border:2px solid transparent}
+.rank li.you{border-color:var(--sun);background:color-mix(in srgb,var(--sun) 22%,var(--paper))}
+.rank .pos{font-family:var(--f-display);font-weight:800;font-size:1.4rem;text-align:center}
+.rank .av{font-size:32px;text-align:center}
+.rank .nm{font-weight:800;min-width:0;overflow-wrap:anywhere}
+.rank .nm small{display:block;font-weight:700;color:var(--ink-soft);font-size:.8rem}
+.rank .pts{font-family:var(--f-display);font-weight:800;font-size:1.3rem;font-variant-numeric:tabular-nums}
+
+/* parents */
+.parent h2{font-size:1.5rem}
+.parent h3{font-size:1.15rem;margin-bottom:6px}
+.parent section{display:flex;flex-direction:column;gap:10px;border-top:2px dashed var(--line);padding-top:14px}
+.parent section:first-of-type{border-top:0;padding-top:0}
+.field{display:flex;flex-direction:column;gap:4px;font-weight:700}
+input[type=text],input[type=password],input[type=number],select{font:inherit;font-weight:700;padding:10px 12px;border-radius:12px;border:2px solid var(--line);background:var(--stage);color:var(--ink);min-height:48px;max-width:100%}
+.switch{display:flex;gap:10px;align-items:center;font-weight:700}
+.switch input{width:26px;height:26px;accent-color:var(--leaf)}
+.avatars{display:flex;flex-wrap:wrap;gap:6px}
+.avatars button{font-size:28px;width:52px;height:52px;border-radius:14px;border:2px solid var(--line);background:var(--stage)}
+.avatars button[aria-pressed="true"]{border-color:var(--leaf);background:color-mix(in srgb,var(--leaf) 20%,var(--paper))}
+.code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:1.6rem;font-weight:800;letter-spacing:.2em;background:var(--stage);border-radius:12px;padding:6px 12px;user-select:all}
+.req{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--stage);border-radius:14px;padding:8px 10px}
+.req .av{font-size:28px}
+.req b{margin-right:auto}
+.gate{display:flex;flex-direction:column;gap:12px;max-width:440px}
+.note{font-size:.9rem;color:var(--ink-soft)}
+.err{color:var(--coral);font-weight:800}
+.empty{padding:18px;border:2px dashed var(--line);border-radius:18px;text-align:center;color:var(--ink-soft);font-weight:700}
+.credits table{border-collapse:collapse;width:100%;font-size:.88rem}
+.credits td,.credits th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.credits .tw{overflow-x:auto}
+.credits a{color:var(--leaf);font-weight:700}
+
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:999px;font-weight:800;z-index:80;box-shadow:var(--shadow);max-width:calc(100% - 32px);text-align:center}
+.plus{position:fixed;z-index:60;font-family:var(--f-display);font-weight:800;font-size:2rem;color:var(--sun-ink);background:var(--sun);padding:2px 14px;border-radius:999px;pointer-events:none;animation:up 1.1s ease-out forwards}
+@keyframes up{from{opacity:1;transform:translate(-50%,0)}to{opacity:0;transform:translate(-50%,-70px)}}
+@media (max-width:430px){.top{gap:5px}.iconbtn{min-width:44px;height:44px;padding:0 8px;font-size:20px;border-radius:14px}.pill.score{padding:5px 10px}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+
+<div class="app" id="app">
+  <header class="top">
+    <div class="brand"><div class="mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M5 19c0-8 5-13 14-14-1 9-6 14-14 14z" fill="#fff"/><path d="M5 19 13 11" stroke="#2E8F60" stroke-width="2" stroke-linecap="round"/></svg></div><h1>Sentieri della Natura</h1></div>
+    <span class="me" title="Il tuo esploratore"><span class="av" id="meAv">🦊</span><span id="meNick">Esploratore</span></span>
+    <span class="pill score" title="I tuoi punti">⭐ <span id="scoreTxt">0</span></span>
+    <button class="iconbtn" id="goHome" aria-label="Albero">🌳<span class="lbl">Albero</span></button>
+    <button class="iconbtn" id="goAlbum" aria-label="Album">🃏<span class="lbl">Album</span></button>
+    <button class="iconbtn" id="goBoard" aria-label="Classifica">🏆<span class="lbl">Classifica</span></button>
+    <button class="iconbtn" id="goParent" aria-label="Area genitori">🔒</button>
+  </header>
+
+  <main id="vHome" class="mapwrap">
+    <div class="card tree"><svg id="treeSvg" viewBox="0 0 400 570" role="img" aria-label="Albero della vita con le classi di animali"></svg></div>
+    <div class="card legend">
+      <h2>L'albero degli animali</h2>
+      <p class="muted">Come a scuola, anche gli animali sono divisi in <b>classi</b>: pesci, anfibi, rettili, uccelli, mammiferi, insetti. Sull'albero, due rami che partono dallo stesso punto sono parenti stretti.</p>
+      <ul class="muted treefacts">
+        <li>Gli animali con la <b>spina dorsale</b> sono <b>vertebrati</b>.</li>
+        <li>Gli <b>artropodi</b> hanno lo scheletro fuori, come un'armatura: insetti, ragni e granchi.</li>
+        <li>Dal nodo «4 zampe» in su, tutti hanno quattro arti: le ali degli uccelli e le pinne del delfino sono zampe trasformate, e i serpenti le hanno perse.</li>
+        <li>Gli uccelli sono i parenti più vicini dei rettili: discendono dai dinosauri!</li>
+        <li>Sorpresa: la stella marina è più parente nostra che della coccinella.</li>
+      </ul>
+      <p class="muted">Tocca una classe grande per costruire il suo sentiero. Tocca un animale piccolo per guardarlo in 3D.</p>
+      <div class="famlist" id="famList"></div>
+    </div>
+  </main>
+
+  <main id="vTrail" hidden>
+    <div class="trailhead">
+      <button class="iconbtn" id="trailBack" aria-label="Torna all'albero">⬅️</button>
+      <div class="tt"><h2 id="trailTitle"></h2><div class="sub" id="trailSub"></div></div>
+      <span class="pill">Sentiero: <span id="runPts">0</span> pt</span>
+      <span class="pill" id="streakPill" hidden>🔥 <span id="streakN">0</span></span>
+    </div>
+    <div class="scene" id="scene" style="margin-top:12px"></div>
+    <div class="card ask" id="askBox" style="margin-top:12px"></div>
+  </main>
+
+  <main id="vAlbum" class="card album" hidden>
+    <div class="row" style="justify-content:space-between"><h2>🃏 Il mio album</h2><span class="pill" id="albCount"></span></div>
+    <p class="muted" style="margin:0">Ogni animale che trovi sul sentiero entra nell'album. Tocca una carta per guardarlo in 3D e ruotarlo.</p>
+    <div id="albBody" style="display:flex;flex-direction:column;gap:18px;margin-top:12px"></div>
+  </main>
+
+  <main id="vBoard" class="card board" hidden>
+    <div class="row" style="justify-content:space-between"><h2>🏆 Classifica</h2><button class="btn alt" id="boardRefresh">🔄 Aggiorna</button></div>
+    <div id="boardBody" style="display:flex;flex-direction:column;gap:12px;margin-top:10px"></div>
+  </main>
+
+  <main id="vParent" class="card parent" hidden></main>
+
+  <main id="vCredits" class="card credits" hidden></main>
+
+  <main id="vPause" class="card finish" hidden>
+    <div style="font-size:72px">🦉💤</div>
+    <h2>Pausa, esploratore!</h2>
+    <p class="muted">Per oggi il tempo di gioco è finito. Gli animali ti aspettano domani!</p>
+    <button class="btn alt" id="pauseParent">🔒 Sono un genitore</button>
+  </main>
+</div>
+
+<div class="sheet" id="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="sheetTitle"><div class="panel" id="sheetPanel"></div></div>
+
+<script>
+"use strict";
+const DATA={"fams": [{"id": "pesci", "name": "Pesci", "one": "un pesce", "art": "i", "icon": "pesci", "color": "#2E86C1", "group": "vert", "sky": ["#8FD3F4", "#1E6FA8"], "ground": "#E9D7A6", "intro": "I pesci vivono sempre in acqua. Respirano con le branchie e nuotano muovendo pinne e coda.", "traits": [["🫧", "Respirano sott'acqua con le branchie"], ["🌊", "Nuotano con pinne e coda"], ["✨", "Quasi tutti hanno il corpo coperto di squame"]], "sp": [{"id": "pagliaccio", "n": "Pesce pagliaccio", "d": "il pesce pagliaccio", "sci": "Amphiprion ocellaris", "hab": "Le barriere coralline dei mari caldi, tra i tentacoli degli anemoni", "food": "Alghe e animaletti piccolissimi", "size": "Lungo come un dito: circa 8 centimetri", "look": "Guarda le sue strisce bianche e le pinne arrotondate.", "q": "Come respirano i pesci sott'acqua?", "o": [["🫁", "Con i polmoni", 0], ["🫧", "Con le branchie", 1], ["👃", "Con il naso", 0]], "f": "Le branchie prendono l'ossigeno direttamente dall'acqua. Il pesce pagliaccio si nasconde tra i tentacoli dell'anemone, che lo protegge.", "card": "Il pesce pagliaccio vive nelle barriere coralline. Ha strisce bianche e arancioni e abita tra i tentacoli di un anemone di mare."}, {"id": "squalo", "n": "Squalo mako", "d": "lo squalo mako", "sci": "Isurus oxyrinchus", "hab": "Gli oceani aperti di tutto il mondo, anche il Mediterraneo", "food": "Pesci e calamari", "size": "Lungo come un'automobile: fino a 4 metri", "look": "Guarda la coda a forma di mezzaluna: è fatta per andare velocissimo.", "q": "Con che cosa nuota lo squalo?", "o": [["🌊", "Con pinne e coda", 1], ["🦵", "Con le zampe", 0]], "f": "Il mako è lo squalo più veloce del mare. Muove la coda a destra e a sinistra e usa le pinne per girare.", "card": "Lo squalo mako è un pesce velocissimo. Vive negli oceani e ha tante file di denti: quando un dente cade, ne cresce uno nuovo."}, {"id": "pescepalla", "n": "Pesce palla", "d": "il pesce palla", "sci": "Tetraodontidae", "hab": "I mari caldi di tutto il mondo; alcuni vivono anche nei fiumi", "food": "Gamberetti, molluschi e vermetti", "size": "Spesso lungo come una matita: circa 20 centimetri", "look": "Guarda la sua pancia: può riempirsi d'acqua come un palloncino.", "q": "Cosa fa il pesce palla quando ha paura?", "o": [["🫥", "Diventa invisibile", 0], ["🎈", "Si gonfia come un pallone", 1]], "f": "Si riempie d'acqua e diventa una grossa palla: così nessuno riesce a mangiarlo!", "card": "Il pesce palla vive nel mare. Quando ha paura beve tanta acqua e si gonfia come un pallone. Nel modello 3D c'è un pesce palla giapponese ancora giovane."}, {"id": "trota", "n": "Trota iridea", "d": "la trota", "sci": "Oncorhynchus mykiss", "hab": "Fiumi e laghi di acqua dolce e fredda", "food": "Insetti, larve e piccoli pesci", "size": "Lunga come un braccio: circa 50 centimetri", "look": "Guarda la striscia rosa sul fianco e i puntini scuri.", "q": "Dove vive la trota?", "o": [["🏞️", "Nei fiumi di acqua dolce", 1], ["🏜️", "Nel deserto", 0]], "f": "Alcuni pesci vivono nel mare salato, altri nei fiumi e nei laghi di acqua dolce, come la trota.", "card": "La trota iridea vive nei fiumi freddi. Sul fianco ha una striscia rosa che brilla come l'arcobaleno."}]}, {"id": "anfibi", "name": "Anfibi", "one": "un anfibio", "art": "gli", "icon": "anfibi", "color": "#3E9B4F", "group": "vert", "sky": ["#C4EBCB", "#5FA86B"], "ground": "#4E8A43", "intro": "Gli anfibi fanno una doppia vita: da piccoli vivono in acqua, da grandi anche sulla terra. La loro pelle è nuda, senza squame né peli, e deve restare umida.", "traits": [["💧", "Hanno la pelle nuda e umida"], ["🥚", "Quasi tutti depongono le uova nell'acqua"], ["🔄", "Da piccoli cambiano forma: il girino diventa rana"]], "sp": [{"id": "rana", "n": "Rana freccia", "d": "la rana freccia", "sci": "Phyllobates", "hab": "Le foreste pluviali del Sud America", "food": "Formiche e piccoli insetti", "size": "Piccola come un tappo di bottiglia: da 2 a 5 centimetri", "look": "Guarda i suoi colori accesi: dicono a tutti di stare lontani.", "q": "Quando è piccola, la rana è...", "o": [["🐣", "Un pulcino", 0], ["〰️", "Un girino che nuota", 1]], "f": "Il girino ha la coda e respira in acqua. Poi gli spuntano le zampe e diventa una rana! Il papà della rana freccia porta i girini sulla schiena fino a una pozza d'acqua.", "card": "La rana freccia vive nella foresta pluviale. È piccolissima e coloratissima: i suoi colori avvisano che è velenosa."}, {"id": "tritone", "n": "Tritone", "d": "il tritone", "sci": "Cynops pyrrhogaster", "hab": "Stagni, ruscelli e risaie del Giappone", "food": "Vermetti, larve e piccoli insetti", "size": "Lungo come una matita corta: circa 10 centimetri", "look": "Guarda la sua pelle lucida e la coda piatta, fatta per nuotare.", "q": "Com'è la pelle degli anfibi?", "o": [["🪶", "Piena di piume", 0], ["🐚", "Dura come un guscio", 0], ["💧", "Nuda e umida", 1]], "f": "Il tritone sembra una lucertola, ma ha la pelle bagnata e depone le uova in acqua: è un anfibio!", "card": "Il tritone vive negli stagni. Sembra una lucertola, ma è un anfibio: ha la pelle umida e la pancia rossa come il fuoco."}, {"id": "rospo", "n": "Rospo delle canne", "d": "il rospo", "sci": "Rhinella marina", "hab": "Prati e boschi umidi delle Americhe", "food": "Insetti, lumache e vermi", "size": "Grande come la mano di un papà: circa 15 centimetri", "look": "Guarda la sua pelle piena di bitorzoli.", "q": "Dove depone le uova il rospo?", "o": [["🌳", "In cima a un albero", 0], ["💦", "Nell'acqua", 1]], "f": "Quasi tutti gli anfibi tornano in acqua per deporre le uova: lì nascono i girini.", "card": "Il rospo delle canne è uno dei rospi più grandi del mondo. Ha la pelle bitorzoluta e caccia insetti di notte."}]}, {"id": "rettili", "name": "Rettili", "one": "un rettile", "art": "i", "icon": "rettili", "color": "#B97C25", "group": "vert", "sky": ["#FBE3B0", "#E3A85A"], "ground": "#D9B47A", "intro": "I rettili hanno la pelle asciutta coperta di squame. Amano il sole, perché il sole li scalda.", "traits": [["🧱", "Hanno la pelle asciutta con squame o scudi"], ["☀️", "Si scaldano al sole: non producono calore da soli"], ["🥚", "Quasi tutti depongono uova con il guscio"]], "sp": [{"id": "agama", "n": "Agama stellata", "d": "l'agama", "sci": "Stellagama stellio", "hab": "Le rocce assolate di Grecia e Turchia", "food": "Insetti e qualche fiore", "size": "Lunga come un righello: circa 30 centimetri con la coda", "look": "Guarda le squame sulla schiena e le zampe con le unghie per arrampicarsi.", "q": "Perché la lucertola sta al sole?", "o": [["🌡️", "Per scaldarsi", 1], ["😎", "Per abbronzarsi", 0]], "f": "I rettili non producono calore da soli: il sole li riscalda e li rende veloci.", "card": "L'agama stellata è una lucertola che vive sulle rocce. Ogni mattina si mette al sole per scaldarsi."}, {"id": "tartaruga", "n": "Tartaruga embricata", "d": "la tartaruga marina", "sci": "Eretmochelys imbricata", "hab": "Le barriere coralline dei mari caldi", "food": "Spugne di mare e meduse", "size": "Lunga quasi un metro, come un bambino sdraiato", "look": "Guarda il guscio fatto di tanti scudi e le zampe a forma di pinna.", "q": "Cosa porta sulla schiena la tartaruga?", "o": [["🎒", "Uno zaino", 0], ["🛡️", "Un guscio duro", 1]], "f": "Il guscio fa parte del suo corpo: è la sua casa e la sua armatura. Le tartarughe marine depongono le uova nella sabbia della spiaggia.", "card": "La tartaruga embricata nuota nei mari caldi. Ha un becco appuntito e un guscio bellissimo fatto di scudi."}, {"id": "biacco", "n": "Biacco", "d": "il biacco", "sci": "Hierophis viridiflavus", "hab": "Campagne, boschi e muretti di tutta Italia", "food": "Lucertole, topolini e grossi insetti", "size": "Lungo come un divano: fino a un metro e mezzo", "look": "Guarda il suo corpo lungo, senza zampe, tutto coperto di squame.", "q": "Cosa copre la pelle dei rettili?", "o": [["🧸", "Il pelo", 0], ["✨", "Le squame", 1], ["🪶", "Le piume", 0]], "f": "Il serpente cresce e cambia la pelle: lascia una muta tutta intera!", "card": "Il biacco è un serpente italiano, spesso nero e lucido. Non è velenoso: se lo incontri, scappa via velocissimo."}, {"id": "alligatore", "n": "Alligatore", "d": "l'alligatore", "sci": "Alligator mississippiensis", "hab": "Paludi e fiumi lenti del Nord America", "food": "Pesci, tartarughe e uccelli", "size": "Lungo come un'automobile: circa 4 metri", "look": "Guarda il muso largo e la coda potente che usa per nuotare.", "q": "Come nascono i piccoli alligatori?", "o": [["🥚", "Da un uovo", 1], ["🤰", "Dalla pancia della mamma", 0]], "f": "La mamma alligatore costruisce un nido, protegge le uova e poi porta i piccoli in acqua dentro la bocca!", "card": "L'alligatore è un parente del coccodrillo. Vive nelle paludi e può restare sott'acqua a lungo senza respirare. Coccodrilli e alligatori sono i parenti più stretti degli uccelli!"}]}, {"id": "uccelli", "name": "Uccelli", "one": "un uccello", "art": "gli", "icon": "uccelli", "color": "#3A72C9", "group": "vert", "sky": ["#D3EAFF", "#7DB3F0"], "ground": "#8CC36A", "intro": "Gli uccelli hanno le piume, il becco e due ali. Nascono tutti da un uovo.", "traits": [["🪶", "Sono gli unici animali di oggi con le piume"], ["🐤", "Hanno il becco e niente denti"], ["🥚", "Nascono da un uovo con il guscio"]], "sp": [{"id": "colibri", "n": "Colibrì", "d": "il colibrì", "sci": "Trochilidae", "hab": "Giardini fioriti e foreste delle Americhe", "food": "Il nettare dei fiori e piccoli insetti", "size": "Piccolo come un pollice: circa 10 centimetri", "look": "Guarda il becco lungo e sottile, perfetto per bere dentro i fiori.", "q": "Cosa copre il corpo degli uccelli?", "o": [["🪶", "Le piume", 1], ["🧸", "Il pelo", 0], ["✨", "Le squame", 0]], "f": "Le piume tengono caldo e servono per volare. Il colibrì batte le ali così veloce che può volare anche all'indietro!", "card": "Il colibrì è uno degli uccelli più piccoli del mondo. Batte le ali tantissime volte al secondo e sta fermo in aria come un elicottero."}, {"id": "pinguino", "n": "Pinguino africano", "d": "il pinguino", "sci": "Spheniscus demersus", "hab": "Le coste del Sudafrica, dove fa caldo", "food": "Pesci piccoli, come sardine e acciughe", "size": "Alto come un bambino di due anni: circa 60 centimetri", "look": "Guarda le sue ali: sono corte e dure, come remi.", "q": "Il pinguino ha le ali, ma...", "o": [["🚀", "Vola altissimo", 0], ["🏊", "Le usa per nuotare", 1]], "f": "Non tutti gli uccelli volano! Il pinguino usa le ali per volare sott'acqua.", "card": "Il pinguino africano vive dove fa caldo, non sul ghiaccio. È un nuotatore bravissimo e cammina dondolando."}, {"id": "barbagianni", "n": "Barbagianni", "d": "il barbagianni", "sci": "Tyto alba", "hab": "Campagne, fienili e vecchie case, anche in Italia", "food": "Topi e piccoli roditori", "size": "Alto come un righello: circa 35 centimetri", "look": "Guarda la sua faccia a forma di cuore: raccoglie i suoni come un'antenna.", "q": "Gli uccelli hanno i denti?", "o": [["🦷", "Sì, tanti denti", 0], ["🐤", "No, hanno il becco", 1]], "f": "Gli uccelli non hanno denti: il barbagianni inghiotte i topolini interi, poi sputa una pallina di ossa e peli che si chiama borra.", "card": "Il barbagianni è un rapace notturno, parente del gufo. Di notte sente un topolino che si muove nell'erba, anche al buio."}, {"id": "gallina", "n": "Gallina", "d": "la gallina", "sci": "Gallus gallus domesticus", "hab": "Fattorie e cortili di tutto il mondo", "food": "Semi, chicchi di grano e vermetti", "size": "Grande come un pallone: circa 40 centimetri", "look": "Guarda la cresta rossa sulla testa e le zampe con gli artigli.", "q": "Da dove nascono i pulcini?", "o": [["🤰", "Dalla pancia della mamma", 0], ["🥚", "Da un uovo", 1]], "f": "La gallina cova l'uovo per ventuno giorni, poi il pulcino rompe il guscio ed esce.", "card": "La gallina vive nelle fattorie. Fa le uova e le tiene al caldo sotto le piume finché nascono i pulcini."}]}, {"id": "mammiferi", "name": "Mammiferi", "one": "un mammifero", "art": "i", "icon": "mammiferi", "color": "#C8642F", "group": "vert", "sky": ["#FFE3CB", "#F0A46B"], "ground": "#7DB45A", "intro": "I mammiferi hanno i peli e da piccoli bevono il latte della mamma. Anche tu sei un mammifero!", "traits": [["🧸", "Hanno peli o pelliccia, almeno da piccoli"], ["🍼", "Da piccoli bevono il latte della mamma"], ["🫁", "Respirano aria con i polmoni"]], "sp": [{"id": "cane", "n": "Cane", "d": "il cane", "sci": "Canis familiaris", "hab": "Le case delle persone, in tutto il mondo", "food": "Carne e crocchette", "size": "Alto come il tuo ginocchio: circa 40 centimetri", "look": "Guarda il pelo folto e la coda arricciata di questo Shiba Inu.", "q": "Come nascono i cuccioli di cane?", "o": [["🥚", "Da un uovo", 0], ["🤰", "Dalla pancia della mamma", 1]], "f": "Quasi tutti i mammiferi crescono nella pancia della mamma e, appena nati, bevono il suo latte.", "card": "Il cane è l'amico più antico delle persone. Ha un naso bravissimo a sentire gli odori. Nel modello 3D c'è uno Shiba Inu, un cane che viene dal Giappone."}, {"id": "delfino", "n": "Delfino", "d": "il delfino", "sci": "Tursiops truncatus", "hab": "I mari di tutto il mondo, anche il Mediterraneo", "food": "Pesci e calamari", "size": "Lungo come due adulti sdraiati: circa 3 metri", "look": "Guarda il buco sopra la testa: si chiama sfiatatoio e serve per respirare.", "q": "Il delfino vive nel mare. Come respira?", "o": [["🫁", "Sale su a prendere aria", 1], ["🫧", "Con le branchie", 0]], "f": "Il delfino non è un pesce! Respira aria con i polmoni, dal buco sulla testa.", "card": "Il delfino è un mammifero che vive nel mare. È molto intelligente e parla con gli amici con fischi e schiocchi."}, {"id": "pipistrello", "n": "Pipistrello della frutta", "d": "il pipistrello", "sci": "Pteropus", "hab": "Le foreste calde di Asia, Africa e Australia", "food": "Frutta matura e nettare", "size": "Con le ali aperte è largo come un tavolo: più di un metro", "look": "Guarda le sue ali: sono fatte di pelle tesa tra dita lunghissime.", "q": "Il pipistrello vola. Cosa beve da piccolo?", "o": [["🌸", "Il nettare dei fiori", 0], ["🍼", "Il latte della mamma", 1]], "f": "Il pipistrello è l'unico mammifero che vola davvero, e i suoi piccoli bevono il latte della mamma.", "card": "Il pipistrello della frutta è chiamato anche volpe volante. Di giorno dorme a testa in giù, di notte va a cercare la frutta."}, {"id": "orso", "n": "Orso bruno", "d": "l'orso", "sci": "Ursus arctos", "hab": "Boschi e montagne, anche in Abruzzo", "food": "Bacche, radici, miele, pesci", "size": "In piedi è più alto di un papà: più di 2 metri", "look": "Guarda la sua pelliccia folta e le zampe grandi con gli artigli.", "q": "Cosa copre il corpo dell'orso?", "o": [["🧸", "La pelliccia", 1], ["🪶", "Le piume", 0], ["✨", "Le squame", 0]], "f": "La pelliccia tiene caldo l'orso anche quando dorme tutto l'inverno nella sua tana.", "card": "L'orso bruno vive nei boschi. Mangia quasi di tutto e d'inverno dorme a lungo nella tana. In Abruzzo vive l'orso marsicano, e sulle Alpi ci sono altri orsi bruni."}]}, {"id": "insetti", "name": "Insetti", "one": "un insetto", "art": "gli", "icon": "insetti", "color": "#B8362B", "group": "inv", "sky": ["#FFF2B8", "#F6C945"], "ground": "#9BC46A", "intro": "Gli insetti hanno sei zampe, due antenne e il corpo diviso in tre parti. Non hanno lo scheletro dentro.", "traits": [["6️⃣", "Hanno sempre 6 zampe"], ["📡", "Hanno due antenne sulla testa"], ["🦴", "Non hanno lo scheletro dentro: sono invertebrati"]], "sp": [{"id": "ape", "n": "Ape cardatrice", "d": "l'ape", "sci": "Anthidium", "hab": "Prati fioriti e giardini", "food": "Nettare e polline dei fiori", "size": "Piccola come un'unghia: circa 1 centimetro e mezzo", "look": "Guarda le strisce gialle e nere e i peletti dove si attacca il polline.", "q": "Come aiutano i fiori le api?", "o": [["🌼", "Portano il polline da un fiore all'altro", 1], ["🚿", "Li innaffiano", 0]], "f": "Volando di fiore in fiore le api trasportano il polline: così nascono frutti e semi.", "card": "L'ape cardatrice è un'ape che vive da sola. Costruisce il nido con la lanugine morbida delle piante."}, {"id": "coccinella", "n": "Coccinella", "d": "la coccinella", "sci": "Coccinella septempunctata", "hab": "Prati, orti e giardini", "food": "Afidi, i pidocchi delle piante", "size": "Piccola come una lenticchia: meno di 1 centimetro", "look": "Gira la coccinella e conta le sue zampe!", "q": "Quante zampe hanno gli insetti?", "o": [["8️⃣", "Otto", 0], ["6️⃣", "Sei", 1], ["4️⃣", "Quattro", 0]], "f": "Contale: tre zampe per lato, sei in tutto. Tutti gli insetti hanno sei zampe.", "card": "La coccinella è un'amica degli orti: mangia gli afidi che rovinano le piante. I suoi colori vivaci avvisano che ha un cattivo sapore."}, {"id": "farfalla", "n": "Farfalla del limone", "d": "la farfalla", "sci": "Papilio demoleus", "hab": "Giardini caldi di Asia e Australia", "food": "Nettare dei fiori; da bruco mangia foglie di limone", "size": "Grande come il palmo della mano: circa 9 centimetri", "look": "Guarda le quattro ali coperte di piccolissime scaglie colorate.", "q": "Prima di essere una farfalla era...", "o": [["🐟", "Un pesciolino", 0], ["🐛", "Un bruco", 1]], "f": "Il bruco mangia tantissimo, poi si chiude nella crisalide ed esce trasformato in farfalla.", "card": "La farfalla del limone da piccola è un bruco che mangia le foglie degli agrumi. Poi diventa una farfalla a scacchi gialli e neri."}, {"id": "formica", "n": "Formica", "d": "la formica", "sci": "Streblognathus peetersi", "hab": "Sotto terra, nelle praterie del Sudafrica", "food": "Altri insetti e piccoli animaletti", "size": "Lunga come una graffetta: circa 2 centimetri e mezzo", "look": "Guarda le antenne piegate: le usa per parlare con le altre formiche.", "q": "Come vivono le formiche?", "o": [["🏠", "Tutte insieme nel formicaio", 1], ["🚶", "Sempre da sole", 0]], "f": "In un formicaio ognuna ha un lavoro: c'è chi cerca il cibo e chi cura le uova. In quasi tutti i formicai c'è una regina che depone le uova.", "card": "Questa è una formica gigante del Sudafrica. Nel suo formicaio non c'è la regina: le uova le depone un'operaia speciale. Come tutte le formiche, solleva cose molto più pesanti di lei."}]}], "extras": [{"id": "ragno", "n": "Tarantola", "d": "la tarantola", "sci": "Brachypelma", "group": "aracnidi", "one": "un aracnide", "why": "La tarantola ha otto zampe: è un aracnide, non un insetto!", "hab": "Deserti e foreste del Messico", "food": "Grilli e altri insetti", "size": "Grande come una mano: circa 15 centimetri", "card": "La tarantola è un grosso ragno peloso. Ha otto zampe, quindi non è un insetto: è un aracnide."}, {"id": "granchio", "n": "Granchio verde", "d": "il granchio", "sci": "Carcinus maenas", "group": "crostacei", "one": "un crostaceo", "why": "Il granchio è un crostaceo: ha dieci zampe e una corazza dura.", "hab": "Spiagge e scogli del mare, anche in Italia", "food": "Vongole, vermi e alghe", "size": "Largo come un biscotto grande: circa 8 centimetri", "card": "Il granchio verde cammina di lato sugli scogli. Ha dieci zampe: le prime due hanno le chele per afferrare il cibo."}, {"id": "lumaca", "n": "Lumaca", "d": "la lumaca", "sci": "Cornu aspersum", "group": "molluschi", "one": "un mollusco", "why": "La lumaca è un mollusco: ha il corpo molle e una conchiglia.", "hab": "Orti, giardini e prati umidi", "food": "Foglie e insalata", "size": "Grande come una noce: circa 3 centimetri", "card": "La lumaca porta sempre la sua casetta sulla schiena. Sulla testa ha quattro tentacoli: sulle punte dei due più lunghi ci sono gli occhi."}, {"id": "stella", "n": "Stella marina", "d": "la stella marina", "sci": "Asteroidea", "group": "echinodermi", "one": "un echinoderma", "why": "La stella marina è un echinoderma: ha la pelle spinosa e vive nel mare.", "hab": "Fondali dei mari di tutto il mondo", "food": "Cozze e vongole", "size": "Larga come una mano aperta: circa 20 centimetri", "card": "La stella marina di solito ha cinque braccia. Se ne perde una, piano piano le ricresce! Anche se non sembra, è più parente nostra che della coccinella."}], "lines": {"welcome": "Ciao, piccolo esploratore! Come a scuola, anche gli animali sono divisi in classi. Scegli una classe sull'albero e costruisci il suo sentiero.", "pause": "Per oggi abbiamo esplorato abbastanza. Gli animali ti aspettano domani!", "look": "Gira l'animale con il dito e guardalo da tutte le parti!", "noquiz": "Non è così. Pensaci ancora e riprova!", "album": "Questo è il tuo album. Tocca un animale per guardarlo in tre di.", "intro_pesci": "I pesci vivono sempre in acqua. Respirano con le branchie e nuotano muovendo pinne e coda.", "pick1_pesci": "Trova un pesce! Toccalo per mettere la prima pietra del sentiero.", "pickn_pesci": "Bravo! Ora trova un altro animale che è un pesce.", "not_pesci": "Non è un pesce. Riprova!", "end_pesci": "Fantastico! Hai completato il sentiero dei pesci. Ecco cosa hanno in comune: Respirano sott'acqua con le branchie. Nuotano con pinne e coda. Quasi tutti hanno il corpo coperto di squame.", "right_pagliaccio": "Sì! Il pesce pagliaccio è un pesce!", "look_pagliaccio": "Guarda le sue strisce bianche e le pinne arrotondate.", "q_pagliaccio": "Come respirano i pesci sott'acqua? con i polmoni, oppure con le branchie, oppure con il naso?", "ok_pagliaccio": "Giusto! Le branchie prendono l'ossigeno direttamente dall'acqua. Il pesce pagliaccio si nasconde tra i tentacoli dell'anemone, che lo protegge.", "is_pagliaccio": "Il pesce pagliaccio è un pesce.", "card_pagliaccio": "Il pesce pagliaccio vive nelle barriere coralline. Ha strisce bianche e arancioni e abita tra i tentacoli di un anemone di mare.", "right_squalo": "Sì! Lo squalo mako è un pesce!", "look_squalo": "Guarda la coda a forma di mezzaluna: è fatta per andare velocissimo.", "q_squalo": "Con che cosa nuota lo squalo? con pinne e coda, oppure con le zampe?", "ok_squalo": "Giusto! Il mako è lo squalo più veloce del mare. Muove la coda a destra e a sinistra e usa le pinne per girare.", "is_squalo": "Lo squalo mako è un pesce.", "card_squalo": "Lo squalo mako è un pesce velocissimo. Vive negli oceani e ha tante file di denti: quando un dente cade, ne cresce uno nuovo.", "right_pescepalla": "Sì! Il pesce palla è un pesce!", "look_pescepalla": "Guarda la sua pancia: può riempirsi d'acqua come un palloncino.", "q_pescepalla": "Cosa fa il pesce palla quando ha paura? diventa invisibile, oppure si gonfia come un pallone?", "ok_pescepalla": "Giusto! Si riempie d'acqua e diventa una grossa palla: così nessuno riesce a mangiarlo!", "is_pescepalla": "Il pesce palla è un pesce.", "card_pescepalla": "Il pesce palla vive nel mare. Quando ha paura beve tanta acqua e si gonfia come un pallone. Nel modello 3D c'è un pesce palla giapponese ancora giovane.", "right_trota": "Sì! La trota è un pesce!", "look_trota": "Guarda la striscia rosa sul fianco e i puntini scuri.", "q_trota": "Dove vive la trota? nei fiumi di acqua dolce, oppure nel deserto?", "ok_trota": "Giusto! Alcuni pesci vivono nel mare salato, altri nei fiumi e nei laghi di acqua dolce, come la trota.", "is_trota": "La trota è un pesce.", "card_trota": "La trota iridea vive nei fiumi freddi. Sul fianco ha una striscia rosa che brilla come l'arcobaleno.", "intro_anfibi": "Gli anfibi fanno una doppia vita: da piccoli vivono in acqua, da grandi anche sulla terra. La loro pelle è nuda, senza squame né peli, e deve restare umida.", "pick1_anfibi": "Trova un anfibio! Toccalo per mettere la prima pietra del sentiero.", "pickn_anfibi": "Bravo! Ora trova un altro animale che è un anfibio.", "not_anfibi": "Non è un anfibio. Riprova!", "end_anfibi": "Fantastico! Hai completato il sentiero degli anfibi. Ecco cosa hanno in comune: Hanno la pelle nuda e umida. Quasi tutti depongono le uova nell'acqua. Da piccoli cambiano forma: il girino diventa rana.", "right_rana": "Sì! La rana freccia è un anfibio!", "look_rana": "Guarda i suoi colori accesi: dicono a tutti di stare lontani.", "q_rana": "Quando è piccola, la rana è... un pulcino, oppure un girino che nuota?", "ok_rana": "Giusto! Il girino ha la coda e respira in acqua. Poi gli spuntano le zampe e diventa una rana! Il papà della rana freccia porta i girini sulla schiena fino a una pozza d'acqua.", "is_rana": "La rana freccia è un anfibio.", "card_rana": "La rana freccia vive nella foresta pluviale. È piccolissima e coloratissima: i suoi colori avvisano che è velenosa.", "right_tritone": "Sì! Il tritone è un anfibio!", "look_tritone": "Guarda la sua pelle lucida e la coda piatta, fatta per nuotare.", "q_tritone": "Com'è la pelle degli anfibi? piena di piume, oppure dura come un guscio, oppure nuda e umida?", "ok_tritone": "Giusto! Il tritone sembra una lucertola, ma ha la pelle bagnata e depone le uova in acqua: è un anfibio!", "is_tritone": "Il tritone è un anfibio.", "card_tritone": "Il tritone vive negli stagni. Sembra una lucertola, ma è un anfibio: ha la pelle umida e la pancia rossa come il fuoco.", "right_rospo": "Sì! Il rospo è un anfibio!", "look_rospo": "Guarda la sua pelle piena di bitorzoli.", "q_rospo": "Dove depone le uova il rospo? in cima a un albero, oppure nell'acqua?", "ok_rospo": "Giusto! Quasi tutti gli anfibi tornano in acqua per deporre le uova: lì nascono i girini.", "is_rospo": "Il rospo è un anfibio.", "card_rospo": "Il rospo delle canne è uno dei rospi più grandi del mondo. Ha la pelle bitorzoluta e caccia insetti di notte.", "intro_rettili": "I rettili hanno la pelle asciutta coperta di squame. Amano il sole, perché il sole li scalda.", "pick1_rettili": "Trova un rettile! Toccalo per mettere la prima pietra del sentiero.", "pickn_rettili": "Bravo! Ora trova un altro animale che è un rettile.", "not_rettili": "Non è un rettile. Riprova!", "end_rettili": "Fantastico! Hai completato il sentiero dei rettili. Ecco cosa hanno in comune: Hanno la pelle asciutta con squame o scudi. Si scaldano al sole: non producono calore da soli. Quasi tutti depongono uova con il guscio.", "right_agama": "Sì! L'agama è un rettile!", "look_agama": "Guarda le squame sulla schiena e le zampe con le unghie per arrampicarsi.", "q_agama": "Perché la lucertola sta al sole? per scaldarsi, oppure per abbronzarsi?", "ok_agama": "Giusto! I rettili non producono calore da soli: il sole li riscalda e li rende veloci.", "is_agama": "L'agama è un rettile.", "card_agama": "L'agama stellata è una lucertola che vive sulle rocce. Ogni mattina si mette al sole per scaldarsi.", "right_tartaruga": "Sì! La tartaruga marina è un rettile!", "look_tartaruga": "Guarda il guscio fatto di tanti scudi e le zampe a forma di pinna.", "q_tartaruga": "Cosa porta sulla schiena la tartaruga? uno zaino, oppure un guscio duro?", "ok_tartaruga": "Giusto! Il guscio fa parte del suo corpo: è la sua casa e la sua armatura. Le tartarughe marine depongono le uova nella sabbia della spiaggia.", "is_tartaruga": "La tartaruga marina è un rettile.", "card_tartaruga": "La tartaruga embricata nuota nei mari caldi. Ha un becco appuntito e un guscio bellissimo fatto di scudi.", "right_biacco": "Sì! Il biacco è un rettile!", "look_biacco": "Guarda il suo corpo lungo, senza zampe, tutto coperto di squame.", "q_biacco": "Cosa copre la pelle dei rettili? il pelo, oppure le squame, oppure le piume?", "ok_biacco": "Giusto! Il serpente cresce e cambia la pelle: lascia una muta tutta intera!", "is_biacco": "Il biacco è un rettile.", "card_biacco": "Il biacco è un serpente italiano, spesso nero e lucido. Non è velenoso: se lo incontri, scappa via velocissimo.", "right_alligatore": "Sì! L'alligatore è un rettile!", "look_alligatore": "Guarda il muso largo e la coda potente che usa per nuotare.", "q_alligatore": "Come nascono i piccoli alligatori? da un uovo, oppure dalla pancia della mamma?", "ok_alligatore": "Giusto! La mamma alligatore costruisce un nido, protegge le uova e poi porta i piccoli in acqua dentro la bocca!", "is_alligatore": "L'alligatore è un rettile.", "card_alligatore": "L'alligatore è un parente del coccodrillo. Vive nelle paludi e può restare sott'acqua a lungo senza respirare. Coccodrilli e alligatori sono i parenti più stretti degli uccelli!", "intro_uccelli": "Gli uccelli hanno le piume, il becco e due ali. Nascono tutti da un uovo.", "pick1_uccelli": "Trova un uccello! Toccalo per mettere la prima pietra del sentiero.", "pickn_uccelli": "Bravo! Ora trova un altro animale che è un uccello.", "not_uccelli": "Non è un uccello. Riprova!", "end_uccelli": "Fantastico! Hai completato il sentiero degli uccelli. Ecco cosa hanno in comune: Sono gli unici animali di oggi con le piume. Hanno il becco e niente denti. Nascono da un uovo con il guscio.", "right_colibri": "Sì! Il colibrì è un uccello!", "look_colibri": "Guarda il becco lungo e sottile, perfetto per bere dentro i fiori.", "q_colibri": "Cosa copre il corpo degli uccelli? le piume, oppure il pelo, oppure le squame?", "ok_colibri": "Giusto! Le piume tengono caldo e servono per volare. Il colibrì batte le ali così veloce che può volare anche all'indietro!", "is_colibri": "Il colibrì è un uccello.", "card_colibri": "Il colibrì è uno degli uccelli più piccoli del mondo. Batte le ali tantissime volte al secondo e sta fermo in aria come un elicottero.", "right_pinguino": "Sì! Il pinguino è un uccello!", "look_pinguino": "Guarda le sue ali: sono corte e dure, come remi.", "q_pinguino": "Il pinguino ha le ali, ma... vola altissimo, oppure le usa per nuotare?", "ok_pinguino": "Giusto! Non tutti gli uccelli volano! Il pinguino usa le ali per volare sott'acqua.", "is_pinguino": "Il pinguino è un uccello.", "card_pinguino": "Il pinguino africano vive dove fa caldo, non sul ghiaccio. È un nuotatore bravissimo e cammina dondolando.", "right_barbagianni": "Sì! Il barbagianni è un uccello!", "look_barbagianni": "Guarda la sua faccia a forma di cuore: raccoglie i suoni come un'antenna.", "q_barbagianni": "Gli uccelli hanno i denti? sì, tanti denti, oppure no, hanno il becco?", "ok_barbagianni": "Giusto! Gli uccelli non hanno denti: il barbagianni inghiotte i topolini interi, poi sputa una pallina di ossa e peli che si chiama borra.", "is_barbagianni": "Il barbagianni è un uccello.", "card_barbagianni": "Il barbagianni è un rapace notturno, parente del gufo. Di notte sente un topolino che si muove nell'erba, anche al buio.", "right_gallina": "Sì! La gallina è un uccello!", "look_gallina": "Guarda la cresta rossa sulla testa e le zampe con gli artigli.", "q_gallina": "Da dove nascono i pulcini? dalla pancia della mamma, oppure da un uovo?", "ok_gallina": "Giusto! La gallina cova l'uovo per ventuno giorni, poi il pulcino rompe il guscio ed esce.", "is_gallina": "La gallina è un uccello.", "card_gallina": "La gallina vive nelle fattorie. Fa le uova e le tiene al caldo sotto le piume finché nascono i pulcini.", "intro_mammiferi": "I mammiferi hanno i peli e da piccoli bevono il latte della mamma. Anche tu sei un mammifero!", "pick1_mammiferi": "Trova un mammifero! Toccalo per mettere la prima pietra del sentiero.", "pickn_mammiferi": "Bravo! Ora trova un altro animale che è un mammifero.", "not_mammiferi": "Non è un mammifero. Riprova!", "end_mammiferi": "Fantastico! Hai completato il sentiero dei mammiferi. Ecco cosa hanno in comune: Hanno peli o pelliccia, almeno da piccoli. Da piccoli bevono il latte della mamma. Respirano aria con i polmoni.", "right_cane": "Sì! Il cane è un mammifero!", "look_cane": "Guarda il pelo folto e la coda arricciata di questo Shiba Inu.", "q_cane": "Come nascono i cuccioli di cane? da un uovo, oppure dalla pancia della mamma?", "ok_cane": "Giusto! Quasi tutti i mammiferi crescono nella pancia della mamma e, appena nati, bevono il suo latte.", "is_cane": "Il cane è un mammifero.", "card_cane": "Il cane è l'amico più antico delle persone. Ha un naso bravissimo a sentire gli odori. Nel modello 3D c'è uno Shiba Inu, un cane che viene dal Giappone.", "right_delfino": "Sì! Il delfino è un mammifero!", "look_delfino": "Guarda il buco sopra la testa: si chiama sfiatatoio e serve per respirare.", "q_delfino": "Il delfino vive nel mare. Come respira? sale su a prendere aria, oppure con le branchie?", "ok_delfino": "Giusto! Il delfino non è un pesce! Respira aria con i polmoni, dal buco sulla testa.", "is_delfino": "Il delfino è un mammifero.", "card_delfino": "Il delfino è un mammifero che vive nel mare. È molto intelligente e parla con gli amici con fischi e schiocchi.", "right_pipistrello": "Sì! Il pipistrello è un mammifero!", "look_pipistrello": "Guarda le sue ali: sono fatte di pelle tesa tra dita lunghissime.", "q_pipistrello": "Il pipistrello vola. Cosa beve da piccolo? il nettare dei fiori, oppure il latte della mamma?", "ok_pipistrello": "Giusto! Il pipistrello è l'unico mammifero che vola davvero, e i suoi piccoli bevono il latte della mamma.", "is_pipistrello": "Il pipistrello è un mammifero.", "card_pipistrello": "Il pipistrello della frutta è chiamato anche volpe volante. Di giorno dorme a testa in giù, di notte va a cercare la frutta.", "right_orso": "Sì! L'orso è un mammifero!", "look_orso": "Guarda la sua pelliccia folta e le zampe grandi con gli artigli.", "q_orso": "Cosa copre il corpo dell'orso? la pelliccia, oppure le piume, oppure le squame?", "ok_orso": "Giusto! La pelliccia tiene caldo l'orso anche quando dorme tutto l'inverno nella sua tana.", "is_orso": "L'orso è un mammifero.", "card_orso": "L'orso bruno vive nei boschi. Mangia quasi di tutto e d'inverno dorme a lungo nella tana. In Abruzzo vive l'orso marsicano, e sulle Alpi ci sono altri orsi bruni.", "intro_insetti": "Gli insetti hanno sei zampe, due antenne e il corpo diviso in tre parti. Non hanno lo scheletro dentro.", "pick1_insetti": "Trova un insetto! Toccalo per mettere la prima pietra del sentiero.", "pickn_insetti": "Bravo! Ora trova un altro animale che è un insetto.", "not_insetti": "Non è un insetto. Riprova!", "end_insetti": "Fantastico! Hai completato il sentiero degli insetti. Ecco cosa hanno in comune: Hanno sempre 6 zampe. Hanno due antenne sulla testa. Non hanno lo scheletro dentro: sono invertebrati.", "right_ape": "Sì! L'ape è un insetto!", "look_ape": "Guarda le strisce gialle e nere e i peletti dove si attacca il polline.", "q_ape": "Come aiutano i fiori le api? portano il polline da un fiore all'altro, oppure li innaffiano?", "ok_ape": "Giusto! Volando di fiore in fiore le api trasportano il polline: così nascono frutti e semi.", "is_ape": "L'ape è un insetto.", "card_ape": "L'ape cardatrice è un'ape che vive da sola. Costruisce il nido con la lanugine morbida delle piante.", "right_coccinella": "Sì! La coccinella è un insetto!", "look_coccinella": "Gira la coccinella e conta le sue zampe!", "q_coccinella": "Quante zampe hanno gli insetti? otto, oppure sei, oppure quattro?", "ok_coccinella": "Giusto! Contale: tre zampe per lato, sei in tutto. Tutti gli insetti hanno sei zampe.", "is_coccinella": "La coccinella è un insetto.", "card_coccinella": "La coccinella è un'amica degli orti: mangia gli afidi che rovinano le piante. I suoi colori vivaci avvisano che ha un cattivo sapore.", "right_farfalla": "Sì! La farfalla è un insetto!", "look_farfalla": "Guarda le quattro ali coperte di piccolissime scaglie colorate.", "q_farfalla": "Prima di essere una farfalla era... un pesciolino, oppure un bruco?", "ok_farfalla": "Giusto! Il bruco mangia tantissimo, poi si chiude nella crisalide ed esce trasformato in farfalla.", "is_farfalla": "La farfalla è un insetto.", "card_farfalla": "La farfalla del limone da piccola è un bruco che mangia le foglie degli agrumi. Poi diventa una farfalla a scacchi gialli e neri.", "right_formica": "Sì! La formica è un insetto!", "look_formica": "Guarda le antenne piegate: le usa per parlare con le altre formiche.", "q_formica": "Come vivono le formiche? tutte insieme nel formicaio, oppure sempre da sole?", "ok_formica": "Giusto! In un formicaio ognuna ha un lavoro: c'è chi cerca il cibo e chi cura le uova. In quasi tutti i formicai c'è una regina che depone le uova.", "is_formica": "La formica è un insetto.", "card_formica": "Questa è una formica gigante del Sudafrica. Nel suo formicaio non c'è la regina: le uova le depone un'operaia speciale. Come tutte le formiche, solleva cose molto più pesanti di lei.", "is_ragno": "La tarantola ha otto zampe: è un aracnide, non un insetto!", "card_ragno": "La tarantola è un grosso ragno peloso. Ha otto zampe, quindi non è un insetto: è un aracnide.", "is_granchio": "Il granchio è un crostaceo: ha dieci zampe e una corazza dura.", "card_granchio": "Il granchio verde cammina di lato sugli scogli. Ha dieci zampe: le prime due hanno le chele per afferrare il cibo.", "is_lumaca": "La lumaca è un mollusco: ha il corpo molle e una conchiglia.", "card_lumaca": "La lumaca porta sempre la sua casetta sulla schiena. Sulla testa ha quattro tentacoli: sulle punte dei due più lunghi ci sono gli occhi.", "is_stella": "La stella marina è un echinoderma: ha la pelle spinosa e vive nel mare.", "card_stella": "La stella marina di solito ha cinque braccia. Se ne perde una, piano piano le ricresce! Anche se non sembra, è più parente nostra che della coccinella."}, "credits": {"pagliaccio": {"photo": {"title": "iNaturalist, foto 325718858", "artist": "© Petr Knotek, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/325718858"}, "model": {"name": "Clown Fish", "user": "BlueMesh", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/fe11968d55574131b1bfaa8c87566a79"}}, "squalo": {"photo": {"title": "iNaturalist, foto 74638241", "artist": "© Fábio Olmos, some rights reserved (CC BY), uploaded by Fábio Olmos", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/74638241"}, "model": {"name": "Model 62A - Shortfin Mako Shark", "user": "DigitalLife3D", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/d5727703d975454893724ea58d195ddf"}}, "pescepalla": {"photo": {"title": "iNaturalist, foto 434550032", "artist": "© Michal Maňas, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/434550032"}, "model": {"name": "ショウサイフグ 幼魚 Puffer, Takifugu snyderi", "user": "ffish.asia / floraZia.com", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/7cbf59ce656e4bab827d80e0a55a624f"}}, "trota": {"photo": {"title": "iNaturalist, foto 127663820", "artist": "© Bruce Deagle, some rights reserved (CC BY), uploaded by Bruce Deagle", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/127663820"}, "model": {"name": "Rainbow Trout", "user": "GentryHS EAST", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/a3c84afcb0324e9c9cac63697e066229"}}, "rana": {"photo": {"title": "iNaturalist, foto 95423919", "artist": "© Brian Gratwicke, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/95423919"}, "model": {"name": "Model 19 - Black-legged Poison Frog", "user": "DigitalLife3D", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/ab1f6c3c5229421d83b3e68443d566c9"}}, "tritone": {"photo": {"title": "iNaturalist, foto 263497962", "artist": "no rights reserved", "license": "CC0", "page": "https://www.inaturalist.org/photos/263497962"}, "model": {"name": "アカハライモリ ♀ Japanese newt, Cynops pyrrhogaster", "user": "ffish.asia / floraZia.com", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/e32979b75906415eb8dc511b078856a0"}}, "rospo": {"photo": {"title": "iNaturalist, foto 314305758", "artist": "© Connor Margetts, some rights reserved (CC BY), uploaded by Connor Margetts", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/314305758"}, "model": {"name": "Cane Toad", "user": "RISD Nature Lab", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/12fa30dcf033449e9ded127ab03903f6"}}, "agama": {"photo": {"title": "iNaturalist, foto 202663342", "artist": "© Jan Ebr &amp; Ivana Ebrová, some rights reserved (CC BY), uploaded by Jan Ebr &amp; Ivana Ebrová", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/202663342"}, "model": {"name": "Model 59A - Sling tailed Agama", "user": "DigitalLife3D", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/22f56f22ae564cdc8ef0242c7b08456b"}}, "tartaruga": {"photo": {"title": "iNaturalist, foto 464186508", "artist": "© B.navez, some rights reserved (CC BY-SA)", "license": "CC BY-SA 4.0", "page": "https://www.inaturalist.org/photos/464186508"}, "model": {"name": "Hawksbill Sea Turtle", "user": "Auckland Museum", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/b7294b6b1ad64cc6b624f1185be8523e"}}, "biacco": {"photo": {"title": "iNaturalist, foto 313046", "artist": "© Marco Bertolini, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/313046"}, "model": {"name": "Snake Model", "user": "dercruz926", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/ce642db7a44b4cbb9bbae22b977df0ae"}}, "alligatore": {"photo": {"title": "iNaturalist, foto 32333837", "artist": "no rights reserved, uploaded by Vijay Barve", "license": "CC0", "page": "https://www.inaturalist.org/photos/32333837"}, "model": {"name": "Alligator animation", "user": "dinomaster", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/d80372b71bc74dd9af6a0865ccb9091f"}}, "colibri": {"photo": {"title": "iNaturalist, foto 117315866", "artist": "no rights reserved", "license": "CC0", "page": "https://www.inaturalist.org/photos/117315866"}, "model": {"name": "Hummingbird", "user": "Mask", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/48a915e2c4ce44239f0be46b5a3fafc4"}}, "pinguino": {"photo": {"title": "iNaturalist, foto 39662", "artist": "© 116916927065934112165, some rights reserved (CC BY), uploaded by 116916927065934112165", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/39662"}, "model": {"name": "Black-footed Penguin", "user": "Innovation Studio", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/b10454cd501d4d7187842f471de153b7"}}, "barbagianni": {"photo": {"title": "iNaturalist, foto 66539287", "artist": "© Andrew Bazdyrev, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/66539287"}, "model": {"name": "Common Barn Owl", "user": "Innovation Studio", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/19c989a6681145bc999c332699eb852e"}}, "gallina": {"photo": {"title": "iNaturalist, foto 309572732", "artist": "no rights reserved", "license": "CC0", "page": "https://www.inaturalist.org/photos/309572732"}, "model": {"name": "chicken", "user": "polyplant3d", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/fef7c1969ee2420ea0e1481c3b4e6ec0"}}, "cane": {"photo": {"title": "iNaturalist, foto 253547517", "artist": "© Michelle W. （鍾偉瑋）, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/253547517"}, "model": {"name": "Animated Dog, Shiba Inu", "user": "quander", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/9abfce885a834399b2c3ccaed51cd474"}}, "delfino": {"photo": {"title": "iNaturalist, foto 186561621", "artist": "© Laurent Bouveret, some rights reserved (CC BY-SA)", "license": "CC BY-SA 4.0", "page": "https://www.inaturalist.org/photos/186561621"}, "model": {"name": "Model 61A - Bottlenose Dolphin", "user": "DigitalLife3D", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/2ec20f15b08c4c2fb16e4df5d837b893"}}, "pipistrello": {"photo": {"title": "iNaturalist, foto 513944704", "artist": "© Tony Eales, some rights reserved (CC BY-SA)", "license": "CC BY-SA 4.0", "page": "https://www.inaturalist.org/photos/513944704"}, "model": {"name": "Bat | Kelelawar", "user": "denys4624", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/01a0487f34fd4c6598159d2c55259dca"}}, "orso": {"photo": {"title": "iNaturalist, foto 9581603", "artist": "© Annika Lindqvist, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/9581603"}, "model": {"name": "Bear Walk Animation 🐻", "user": "Nyilonelycompany", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/bb4cbf36165e47a2a1331be6a968c4f6"}}, "ape": {"photo": {"title": "iNaturalist, foto 25239148", "artist": "© Amy Schnebelin, some rights reserved (CC BY)", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/25239148"}, "model": {"name": "Anthidium forcipatum ♀ (Mesh) [1.5cm]", "user": "Thomas Flynn", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/bc13bce1dfcf4314913dbd12d5bb9649"}}, "coccinella": {"photo": {"title": "iNaturalist, foto 220339613", "artist": "© Casey H. Richart, some rights reserved (CC BY), uploaded by Casey H. Richart", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/220339613"}, "model": {"name": "Ladybug", "user": "Rafael Rodrigues", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/899587f5843345649b1ee069d8922071"}}, "farfalla": {"photo": {"title": "iNaturalist, foto 88130944", "artist": "no rights reserved", "license": "CC0", "page": "https://www.inaturalist.org/photos/88130944"}, "model": {"name": "Common Lime Butterfly (Smoothie-3D)", "user": "Thomas Flynn", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/078da6e1f86c4d2ca874e3f4381becb8"}}, "formica": {"photo": {"title": "iNaturalist, foto 64509485", "artist": "© Nicola van Berkel, some rights reserved (CC BY-SA)", "license": "CC BY-SA 4.0", "page": "https://www.inaturalist.org/photos/64509485"}, "model": {"name": "Streblognathus peetersi", "user": "Digital Archive of Natural History (DiNArDa)", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/b92aacdc5e914d6aa15aadedb554513c"}}, "ragno": {"photo": {"title": "iNaturalist, foto 4016251", "artist": "© Alan Rockefeller, some rights reserved (CC BY), uploaded by Alan Rockefeller", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/4016251"}, "model": {"name": "Tarantula", "user": "Alexander.Treiner", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/6890f5b34af947f4b416a23cbd4e56c0"}}, "granchio": {"photo": {"title": "iNaturalist, foto 330901450", "artist": "© Bex Goreham, some rights reserved (CC BY), uploaded by Bex Goreham", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/330901450"}, "model": {"name": "Европейский зелёный краб | Carcinus maenas", "user": "darwinmuseum.ru", "license": "CC0", "url": "https://sketchfab.com/3d-models/36fcdd98f9df46fb80750a8faeb5ea3d"}}, "lumaca": {"photo": {"title": "iNaturalist, foto 341750361", "artist": "© stanze, some rights reserved (CC BY-SA)", "license": "CC BY-SA 4.0", "page": "https://www.inaturalist.org/photos/341750361"}, "model": {"name": "Friendly Snail", "user": "Fernigan", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/d5c902837556422c9eb651b2ef17abff"}}, "stella": {"photo": {"title": "iNaturalist, foto 204078466", "artist": "© Jamie O'Neill, some rights reserved (CC BY), uploaded by Jamie O'Neill", "license": "CC BY 4.0", "page": "https://www.inaturalist.org/photos/204078466"}, "model": {"name": "Starfish", "user": "Ian Christopher", "license": "CC BY 4.0", "url": "https://sketchfab.com/3d-models/645b4a2217ef452581428e0510d7e607"}}}};
+const FAMS=DATA.fams, EXTRAS=DATA.extras, LINES=DATA.lines;
+const SP={};FAMS.forEach(f=>f.sp.forEach(s=>{SP[s.id]={...s,fam:f}}));EXTRAS.forEach(x=>{SP[x.id]={...x,extra:true}});
+const FAM_BY=Object.fromEntries(FAMS.map(f=>[f.id,f]));
+const ALL_IDS=Object.keys(SP);
+const TREE={root:[205,540],deut:[150,486],prot:[285,486],vert:[165,385],tetra:[175,300],amnio:[190,215],sauro:[190,130],art:[275,412],ante:[290,335],
+  pesci:[55,300],anfibi:[52,185],mammiferi:[275,165],rettili:[110,60],uccelli:[270,60],insetti:[352,262],
+  stella:[58,480],lumaca:[368,486],ragno:[372,372],granchio:[225,296]};
+/* Real branching order (cladogram): each group hangs from the node where it split off. */
+const TREE_EDGES=[["root","deut",18],["root","prot",15],["deut","vert",16],["prot","art",13],["art","ante",11],["vert","tetra",14],["tetra","amnio",13],["amnio","sauro",11]];
+const TREE_PARENT={pesci:"vert",anfibi:"tetra",mammiferi:"amnio",rettili:"sauro",uccelli:"sauro",insetti:"ante",stella:"deut",lumaca:"prot",ragno:"art",granchio:"ante"};
+const TREE_NODES={tetra:["4 zampe","end"],amnio:["pelle asciutta","end"],sauro:["parenti dei dinosauri","end"],ante:["antenne","start"]};
+/* Small branches: animals that are not one of the game's classes. Label above or below the photo. */
+const TREE_SMALL={stella:["Echinodermi","below"],lumaca:["Molluschi","below"],ragno:["Aracnidi","below"],granchio:["Crostacei","above"]};
+const REP={pesci:"pagliaccio",anfibi:"rana",rettili:"tartaruga",uccelli:"barbagianni",mammiferi:"orso",insetti:"coccinella"};
+const photo=id=>"foto/"+id+".jpg";
+const model=id=>"modelli/"+id+".glb";
+
+/* helpers */
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+const lsGet=(k,d)=>{try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}};
+const lsSet=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+const today=()=>new Date().toISOString().slice(0,10);
+function toast(msg,ms=2600){const t=document.createElement("div");t.className="toast";t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),ms)}
+function plusFx(n,el){if(!n)return;const r=el?el.getBoundingClientRect():{left:innerWidth/2,top:innerHeight/2,width:0};const p=document.createElement("div");p.className="plus";p.textContent="+"+n;p.style.left=(r.left+r.width/2)+"px";p.style.top=r.top+"px";document.body.appendChild(p);setTimeout(()=>p.remove(),1200)}
+
+/* sounds */
+let actx=null;
+function beep(kind){if(!state.settings.sound)return;try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();const notes=kind==="ok"?[523,659,784]:kind==="win"?[523,659,784,1047]:[247,196];notes.forEach((f,i)=>{const o=actx.createOscillator(),g=actx.createGain();o.type=kind==="no"?"triangle":"sine";o.frequency.value=f;const t=actx.currentTime+i*.11;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.14,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+.24);o.connect(g).connect(actx.destination);o.start(t);o.stop(t+.26)})}catch(e){}}
+
+/* narration: pre-recorded neural voice clips, played one after another */
+const voice={el:new Audio(),queue:[],token:0,btn:null,
+  say(ids,btn){this.stop();if(!state.settings.voice)return;this.queue=[].concat(ids);this.btn=btn||null;if(btn)btn.classList.add("on");this.next(++this.token)},
+  next(tok){if(tok!==this.token)return;const id=this.queue.shift();if(!id){this.done();return}
+    const a=this.el;a.src="voce/"+id+".mp3";a.onended=()=>this.next(tok);
+    a.onerror=()=>{this.fallback(LINES[id],tok)};
+    a.play().catch(()=>{if(tok===this.token)this.done()})},
+  fallback(text,tok){if(!text){this.next(tok);return}try{const ss=speechSynthesis;const u=new SpeechSynthesisUtterance(text);u.lang="it-IT";u.rate=.9;u.pitch=1.05;const v=ss.getVoices().filter(v=>/^it/i.test(v.lang));u.voice=v.find(v=>/natural|neural|google|alice|federica|elsa/i.test(v.name))||v[0]||null;u.onend=()=>this.next(tok);ss.speak(u)}catch(e){this.next(tok)}},
+  stop(){this.token++;try{this.el.pause()}catch(e){}try{speechSynthesis.cancel()}catch(e){}this.done()},
+  done(){if(this.btn)this.btn.classList.remove("on");this.btn=null}
+};
+function speakBtn(ids,label){const b=document.createElement("button");b.className="iconbtn speak";b.setAttribute("aria-label",label||"Ascolta");b.textContent="🔊";b.onclick=()=>voice.say(ids,b);return b}
+
+/* state */
+const NICK_A=["Volpe","Gufo","Lontra","Riccio","Panda","Tigre","Delfino","Koala","Lince","Tucano","Castoro","Farfalla"];
+const NICK_B=["Blu","Verde","Viola","Rosa","Arancione","Celeste","Dorato","Argento"];
+const AVATARS=["🦊","🦉","🦦","🦔","🐼","🐯","🐬","🐨","🐱","🦜","🦫","🦋","🐢","🐙"];
+const randomNick=()=>NICK_A[Math.floor(Math.random()*NICK_A.length)]+" "+NICK_B[Math.floor(Math.random()*NICK_B.length)];
+const state={uid:null,db:null,canWrite:true,
+  profile:Object.assign({nick:randomNick(),avatar:"🦊",best:{},leagues:[],seen:{}},lsGet("sn_profile",{})),
+  settings:Object.assign({voice:true,sound:true,multiplayer:false,limit:0,pinHash:null},lsGet("sn_settings",{})),
+  view:"home",parentOk:false};
+state.profile.seen=state.profile.seen||{};
+const total=()=>Object.values(state.profile.best||{}).reduce((s,b)=>s+(b.score||0),0);
+const starsTotal=()=>Object.values(state.profile.best||{}).reduce((s,b)=>s+(b.stars||0),0);
+const cardsCount=()=>ALL_IDS.filter(id=>state.profile.seen[id]).length;
+
+const writeChain={};
+function queueWrite(path,fn){writeChain[path]=(writeChain[path]||Promise.resolve()).then(fn).catch(e=>{if(e&&e.code==="invalid_argument")state.canWrite=false;console.warn("db",e&&e.code)});return writeChain[path]}
+let saveTimer=null;
+/* Online leaderboard client: anonymous device sign-in and a handful of database functions (see supabase/schema.sql). */
+const CFG=window.SN_CONFIG||{};
+const Net={
+  ok:!!(CFG.supabaseUrl&&CFG.supabaseKey),
+  base:String(CFG.supabaseUrl||"").replace(/\/+$/,""),
+  sess:lsGet("sn_auth",null),
+  async auth(path,body){
+    const r=await fetch(this.base+"/auth/v1/"+path,{method:"POST",headers:{apikey:CFG.supabaseKey,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw Object.assign(new Error(j.msg||j.error_description||j.message||("auth "+r.status)),{status:r.status,auth:true});
+    return j},
+  keep(j){this.sess={access_token:j.access_token,refresh_token:j.refresh_token,expires_at:j.expires_at||Math.floor(Date.now()/1000)+(j.expires_in||3600)};lsSet("sn_auth",this.sess)},
+  async token(force){
+    if(!this.ok)throw new Error("not configured");
+    const s=this.sess;
+    if(s&&!force&&s.expires_at*1000>Date.now()+60000)return s.access_token;
+    if(s&&s.refresh_token){try{this.keep(await this.auth("token?grant_type=refresh_token",{refresh_token:s.refresh_token}));return this.sess.access_token}catch(e){if(e.status&&e.status<500){this.sess=null;lsSet("sn_auth",null)}else throw e}}
+    this.keep(await this.auth("signup",{data:{}}));return this.sess.access_token},
+  async rpc(fn,args){
+    const call=tok=>fetch(this.base+"/rest/v1/rpc/"+fn,{method:"POST",headers:{apikey:CFG.supabaseKey,Authorization:"Bearer "+tok,"Content-Type":"application/json"},body:JSON.stringify(args||{})});
+    let r=await call(await this.token());
+    if(r.status===401)r=await call(await this.token(true));
+    const t=await r.text();
+    if(!r.ok){let j={};try{j=JSON.parse(t)}catch(e){}throw Object.assign(new Error(j.message||("rpc "+r.status)),{status:r.status})}
+    return t?JSON.parse(t):null},
+  explain(e){
+    if(!navigator.onLine)return"Serve internet per le classifiche. Il gioco funziona anche senza.";
+    if(e&&e.auth&&/anonymous/i.test(e.message))return"Il server della classifica non accetta ancora i dispositivi: nelle impostazioni di Supabase va attivato “Allow anonymous sign-ins”.";
+    if(e&&e.status===404)return"Il server della classifica non è pronto: va eseguito il file schema.sql nell'SQL Editor di Supabase.";
+    if(e&&/too many leagues/.test(e.message))return"Si può stare in 10 classifiche al massimo.";
+    if(e&&/league full/.test(e.message))return"La classifica è piena (40 esploratori).";
+    return"Il server della classifica non risponde. Riprova tra poco."}
+};
+function syncProfile(){
+  const p=state.profile,on=!!state.settings.multiplayer;
+  if(!Net.ok||(!on&&!Net.sess))return Promise.resolve();
+  return queueWrite("me",()=>Net.rpc("sn_save_me",{p_nick:p.nick,p_avatar:p.avatar,p_total:total(),p_stars:starsTotal(),p_cards:cardsCount(),p_visible:on}));
+}
+function saveProfile(){
+  lsSet("sn_profile",state.profile);
+  clearTimeout(saveTimer);saveTimer=setTimeout(syncProfile,800);
+}
+function saveSettings(){lsSet("sn_settings",state.settings)}
+function markSeen(id){if(!state.profile.seen[id]){state.profile.seen[id]=true;saveProfile()}}
+function renderMe(){$("#meAv").textContent=state.profile.avatar;$("#meNick").textContent=state.profile.nick;$("#scoreTxt").textContent=total()}
+
+/* navigation */
+const VIEWS=["home","trail","album","board","parent","credits","pause"];
+const NAV={home:"#goHome",album:"#goAlbum",board:"#goBoard",parent:"#goParent"};
+function show(v){
+  if(!["parent","pause","credits"].includes(v)&&overLimit())v="pause";
+  if(v!==state.view){voice.stop();if(window.Viewer3D)window.Viewer3D.unmount()}
+  state.view=v;
+  VIEWS.forEach(n=>{$("#v"+cap(n)).hidden=(n!==v)});
+  Object.entries(NAV).forEach(([k,s])=>{const b=$(s);if(k===v)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});
+  if(v==="home")renderHome();
+  if(v==="album")renderAlbum();
+  if(v==="board")renderBoard();
+  if(v==="parent")renderParent();
+  if(v==="credits")renderCredits();
+  window.scrollTo({top:0});
+}
+$("#goHome").onclick=()=>show("home");
+$("#goAlbum").onclick=()=>show("album");
+$("#goBoard").onclick=()=>show("board");
+$("#goParent").onclick=()=>{state.parentOk=false;show("parent")};
+$("#trailBack").onclick=()=>show("home");
+$("#pauseParent").onclick=()=>{state.parentOk=false;show("parent")};
+
+/* play-time limit */
+function playLog(){const l=lsGet("sn_time",{d:today(),s:0});return l.d===today()?l:{d:today(),s:0}}
+function overLimit(){const lim=state.settings.limit|0;return !!lim&&playLog().s>=lim*60}
+setInterval(()=>{if(document.hidden||["parent","pause","credits"].includes(state.view))return;const l=playLog();l.s+=10;lsSet("sn_time",l);if(overLimit()){closeSheet();show("pause");voice.say("pause")}},10000);
+
+/* HOME */
+let welcomed=false;
+function renderHome(){
+  renderMe();
+  const svg=$("#treeSvg"),P=TREE;
+  const curve=(a,b,c)=>`M${a[0]},${a[1]} Q${c[0]},${c[1]} ${b[0]},${b[1]}`;
+  let h=`<defs><linearGradient id="trunk" gradientUnits="userSpaceOnUse" x1="0" y1="570" x2="0" y2="40"><stop offset="0" stop-color="#7A4E2D"/><stop offset="1" stop-color="#A87449"/></linearGradient>`;
+  FAMS.forEach(f=>{const[x,y]=P[f.id];h+=`<clipPath id="tc_${f.id}"><circle cx="${x}" cy="${y}" r="31"/></clipPath>`});
+  h+=`</defs>`;
+  const line=(a,b)=>`M${a[0]},${a[1]} L${b[0]},${b[1]}`;
+  TREE_EDGES.forEach(([a,b,w])=>{h+=`<path d="${line(P[a],P[b])}" stroke="url(#trunk)" stroke-width="${w}" fill="none" stroke-linecap="round"/>`});
+  FAMS.forEach(f=>{const from=P[TREE_PARENT[f.id]],to=P[f.id],b=state.profile.best[f.id];
+    const c=[(from[0]+to[0])/2,(from[1]+to[1])/2+(to[1]<from[1]?14:-14)];
+    h+=`<path d="${curve(from,to,c)}" stroke="${b?f.color:"#A98663"}" stroke-width="${b?11:8}" fill="none" stroke-linecap="round" opacity="${b?1:.75}"/>`});
+  Object.keys(TREE_SMALL).forEach(id=>{const from=P[TREE_PARENT[id]],to=P[id];const c=[(from[0]+to[0])/2,(from[1]+to[1])/2+(to[1]<from[1]?10:-10)];
+    h+=`<path d="${curve(from,to,c)}" stroke="#A98663" stroke-width="6" fill="none" stroke-linecap="round" opacity=".75"/>`});
+  const hub=(p,label,sub,an)=>{const x=an==="end"?p[0]-24:p[0]+24;return `<circle cx="${p[0]}" cy="${p[1]}" r="16" fill="#7A4E2D"/><text x="${x}" y="${p[1]+2}" text-anchor="${an}" class="lbl">${label}</text><text x="${x}" y="${p[1]+18}" text-anchor="${an}" class="small">${sub}</text>`};
+  h+=hub(P.vert,"Vertebrati","spina dorsale","end")+hub(P.art,"Artropodi","scheletro fuori","end");
+  [P.deut,P.prot].forEach(p=>{h+=`<circle cx="${p[0]}" cy="${p[1]}" r="11" fill="#7A4E2D"/>`});
+  Object.entries(TREE_SMALL).forEach(([id,[lab,pos]])=>{const[x,y]=P[id];const ly=pos==="below"?y+42:y-34;
+    h+=`<clipPath id="tc_${id}"><circle cx="${x}" cy="${y}" r="22"/></clipPath><g class="fam small-node" tabindex="0" role="button" data-extra="${id}" aria-label="${esc(SP[id].n)}: ${lab}">
+      <circle cx="${x}" cy="${y}" r="26" fill="var(--paper)"/>
+      <image href="${photo(id)}" x="${x-22}" y="${y-22}" width="44" height="44" preserveAspectRatio="xMidYMid slice" clip-path="url(#tc_${id})"/>
+      <circle class="ring" cx="${x}" cy="${y}" r="24" fill="none" stroke="#6B5B95" stroke-width="4"/>
+      <text x="${x}" y="${ly}" text-anchor="middle" class="lbl" style="font-size:13px">${lab}</text></g>`});
+  Object.entries(TREE_NODES).forEach(([k,[t,an]])=>{const[x,y]=P[k];h+=`<circle cx="${x}" cy="${y}" r="9" fill="#7A4E2D"/><text x="${an==="end"?x-15:x+15}" y="${y+4}" text-anchor="${an}" class="small">${t}</text>`});
+  h+=`<circle cx="${P.root[0]}" cy="${P.root[1]}" r="20" fill="#5E3B21"/><text x="${P.root[0]}" y="${P.root[1]+7}" text-anchor="middle" style="font-size:20px">🌍</text>`;
+  FAMS.forEach(f=>{const[x,y]=P[f.id],b=state.profile.best[f.id];
+    h+=`<g class="fam" tabindex="0" role="button" data-fam="${f.id}" aria-label="${f.name}${b?", completato":""}">
+      <circle cx="${x}" cy="${y}" r="36" fill="var(--paper)"/>
+      <image href="${photo(REP[f.id])}" x="${x-31}" y="${y-31}" width="62" height="62" preserveAspectRatio="xMidYMid slice" clip-path="url(#tc_${f.id})"/>
+      <circle class="ring" cx="${x}" cy="${y}" r="34" fill="none" stroke="${f.color}" stroke-width="5"/>
+      <text x="${x}" y="${y+54}" text-anchor="middle" class="lbl">${f.name}</text>
+      ${b?`<text x="${x}" y="${y-42}" text-anchor="middle" style="font-size:15px;fill:#E3A000">${"★".repeat(b.stars)}${"☆".repeat(3-b.stars)}</text>`:""}
+    </g>`});
+  svg.innerHTML=h;
+  svg.querySelectorAll(".fam").forEach(g=>{const go=()=>g.dataset.extra?openCard(g.dataset.extra):startTrail(g.dataset.fam);g.onclick=go;g.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();go()}}});
+  const list=$("#famList");list.innerHTML="";
+  FAMS.forEach(f=>{const b=state.profile.best[f.id];const got=f.sp.filter(s=>state.profile.seen[s.id]).length;
+    const btn=document.createElement("button");btn.className="famrow";
+    btn.innerHTML=`<img src="${photo(REP[f.id])}" alt=""><span style="min-width:0"><b>${esc(f.name)}</b><span class="t">${got}/${f.sp.length} animali · ${f.group==="vert"?"vertebrati":"invertebrati"}</span></span><span class="st">${b?`<span class="stars">${"★".repeat(b.stars)}${"☆".repeat(3-b.stars)}</span> ${b.score}`:"Gioca ▶"}</span>`;
+    btn.onclick=()=>startTrail(f.id);list.appendChild(btn)});
+}
+
+/* 3D viewer block */
+function viewerBlock(id,{start="3d",auto=true}={}){
+  const s=SP[id];const wrap=document.createElement("div");wrap.className="viewer";
+  if(s.fam)wrap.style.setProperty("--fam",s.fam.color);
+  const tabs=document.createElement("div");tabs.className="tabs3d";
+  const b3=document.createElement("button");b3.textContent="🧊 3D";const bp=document.createElement("button");bp.textContent="📷 Foto";
+  tabs.append(b3,bp);
+  const hint=document.createElement("div");hint.className="hint";hint.textContent="👆 Trascina per girarlo a 360°";
+  let mode=null;
+  function set(m){mode=m;b3.setAttribute("aria-pressed",String(m==="3d"));bp.setAttribute("aria-pressed",String(m==="photo"));
+    if(window.Viewer3D)window.Viewer3D.unmount();wrap.querySelectorAll(".stage3d,img.photo,.loading").forEach(n=>n.remove());
+    if(m==="3d"){
+      const ld=document.createElement("div");ld.className="loading";ld.textContent="Arriva l'animale…";
+      const host=document.createElement("div");host.className="stage3d";
+      wrap.prepend(host,ld);hint.hidden=false;
+      const go=()=>window.Viewer3D.mount(host,model(id),{auto,onLoad:()=>ld.remove(),onError:()=>{ld.textContent="Il modello 3D non si è caricato. Guarda la foto!";setTimeout(()=>{if(mode==="3d"&&host.isConnected)set("photo")},1800)}});
+      if(window.Viewer3D)go();else{let done=false;const h=()=>{if(!done&&host.isConnected){done=true;go()}};window.addEventListener("viewer3d-ready",h,{once:true});setTimeout(()=>{if(!window.Viewer3D&&host.isConnected){done=true;set("photo")}},9000)}
+    } else {const im=document.createElement("img");im.className="photo";im.src=photo(id);im.alt="Foto: "+s.n;wrap.prepend(im);hint.hidden=true}
+  }
+  b3.onclick=()=>set("3d");bp.onclick=()=>set("photo");
+  wrap.append(tabs,hint);set(start);
+  return wrap;
+}
+function factsBlock(id,{withCard=true}={}){
+  const s=SP[id];const d=document.createElement("div");d.className="facts";
+  const famName=s.fam?"Classe: "+s.fam.name:cap(s.group);const color=s.fam?s.fam.color:"#6B5B95";
+  d.innerHTML=`<div class="row" style="gap:8px"><span class="chip" style="background:${color}">${esc(famName)}</span>${s.fam?`<span class="chip" style="background:#5E7A70">${s.fam.group==="vert"?"Vertebrato":"Invertebrato"}</span>`:`<span class="chip" style="background:#5E7A70">Invertebrato</span>`}</div>
+   <h3 id="sheetTitle">${esc(s.n)}</h3><div class="sci">${esc(s.sci)}</div>
+   ${withCard?`<p style="margin:0;font-weight:700">${esc(s.card)}</p>`:""}
+   <div class="factrow"><span>🏠</span><span><b>Dove vive</b>${esc(s.hab)}</span></div>
+   <div class="factrow"><span>🍽️</span><span><b>Cosa mangia</b>${esc(s.food)}</span></div>
+   <div class="factrow"><span>📏</span><span><b>Quanto è grande</b>${esc(s.size)}</span></div>
+   <div class="credit">${esc(creditLine(id))}</div>`;
+  return d;
+}
+function creditLine(id){const c=DATA.credits[id];if(!c)return"";return `Foto: ${c.photo.artist||"iNaturalist"} (${c.photo.license}) · Modello 3D: ${c.model.user} (${c.model.license})`}
+
+/* card sheet */
+function openCard(id){
+  const s=SP[id];const panel=$("#sheetPanel");panel.innerHTML="";
+  const top=document.createElement("div");top.className="row";top.style.justifyContent="space-between";
+  const sp=speakBtn(["card_"+id],"Ascolta la scheda");const close=document.createElement("button");close.className="btn alt close";close.textContent="✕ Chiudi";close.onclick=closeSheet;
+  top.append(sp,close);
+  const grid=document.createElement("div");grid.className="observe";grid.append(viewerBlock(id),factsBlock(id));
+  panel.append(top,grid);$("#sheet").hidden=false;close.focus();voice.say(["card_"+id],sp);
+}
+function closeSheet(){if(window.Viewer3D)window.Viewer3D.unmount();$("#sheet").hidden=true;$("#sheetPanel").innerHTML="";voice.stop()}
+$("#sheet").addEventListener("click",e=>{if(e.target.id==="sheet")closeSheet()});
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("#sheet").hidden)closeSheet()});
+
+/* TRAIL */
+let run=null;
+function trailPoints(n){const pts=[[70,320]];const step=(600-150)/n;for(let i=1;i<=n;i++)pts.push([70+step*i,i%2?140:300]);return pts}
+function startTrail(fid){
+  if(overLimit()){show("pause");return}
+  const f=FAM_BY[fid];
+  run={f,step:0,phase:"pick",pts:0,mistakes:0,streak:0,tries:0,revealed:0};
+  show("trail");
+  $("#trailTitle").textContent=f.name;$("#trailSub").textContent=f.intro;
+  $("#runPts").textContent="0";$("#streakPill").hidden=true;
+  drawScene(false);renderAsk(["intro_"+f.id]);
+}
+const segPath=(a,b)=>{const mx=(a[0]+b[0])/2;return `M${a[0]},${a[1]} C${mx},${a[1]} ${mx},${b[1]} ${b[0]},${b[1]}`};
+function drawScene(animateLast){
+  const f=run.f,n=f.sp.length,P=trailPoints(n);
+  let h=`<svg viewBox="0 0 600 420" role="img" aria-label="Sentiero: ${esc(f.name)}"><defs>
+   <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${f.sky[0]}"/><stop offset="1" stop-color="${f.sky[1]}"/></linearGradient>
+   ${P.map((p,i)=>`<clipPath id="sc${i}"><circle cx="${p[0]}" cy="${p[1]}" r="38"/></clipPath>`).join("")}</defs>
+   <rect width="600" height="420" fill="url(#sky)"/>${sceneDecor(f)}`;
+  for(let i=0;i<n;i++){const d=segPath(P[i],P[i+1]);
+    if(i<run.revealed){const grow=animateLast&&i===run.revealed-1;h+=`<path class="seg done${grow?" grow":""}" d="${d}" stroke="${f.color}" pathLength="100"/>`}
+    else h+=`<path class="seg todo" d="${d}"/>`}
+  h+=`<g><circle cx="${P[0][0]}" cy="${P[0][1]}" r="44" fill="${f.color}" stroke="#fff" stroke-width="5"/><text x="${P[0][0]}" y="${P[0][1]+7}" text-anchor="middle" style="font:800 ${f.name.length>7?14:17}px var(--f-display);fill:#fff">${esc(f.name)}</text></g>`;
+  for(let i=1;i<=n;i++){const[x,y]=P[i];const s=f.sp[i-1];const got=i<=run.revealed;const cur=i===run.revealed+1;
+    h+=`<g${got?` class="stone${animateLast&&i===run.revealed?" pop":""}" data-id="${s.id}" tabindex="0" role="button" aria-label="Scheda: ${esc(s.n)}"`:""}>
+      <ellipse cx="${x}" cy="${y+34}" rx="46" ry="11" fill="rgba(0,0,0,.16)"/>
+      <circle cx="${x}" cy="${y}" r="43" fill="${got?"#fff":"rgba(255,255,255,.55)"}" stroke="${got?f.color:(cur?"#FFC233":"rgba(255,255,255,.9)")}" stroke-width="${cur?7:5}" ${cur?'stroke-dasharray="10 7"':""}/>
+      ${got?`<image href="${photo(s.id)}" x="${x-38}" y="${y-38}" width="76" height="76" preserveAspectRatio="xMidYMid slice" clip-path="url(#sc${i})"/><text class="nm" x="${x}" y="${y+66}" text-anchor="middle">${twoLines(s.n).map((t,k)=>`<tspan x="${x}" dy="${k?"1.05em":0}">${esc(t)}</tspan>`).join("")}</text>`
+           :`<text x="${x}" y="${y+3}" text-anchor="middle" dominant-baseline="central" style="font:800 30px var(--f-display);fill:${cur?"#4D3400":"rgba(22,54,45,.45)"}">${cur?"?":i}</text>`}
+    </g>`}
+  $("#scene").innerHTML=h+"</svg>";
+  $("#scene").querySelectorAll(".stone").forEach(g=>{g.onclick=()=>openCard(g.dataset.id);g.onkeydown=e=>{if(e.key==="Enter"){openCard(g.dataset.id)}}});
+}
+/* Long names go on two balanced lines so they stay big enough to read on a phone. */
+function twoLines(n){if(n.length<=11||!n.includes(" "))return[n];const w=n.split(" ");let best=null;
+  for(let i=1;i<w.length;i++){const a=w.slice(0,i).join(" "),b=w.slice(i).join(" "),d=Math.max(a.length,b.length);if(!best||d<best[0])best=[d,[a,b]]}return best[1]}
+function sceneDecor(f){
+  const g=f.ground;const hills=`<path d="M0,360 C120,320 220,380 340,350 C450,322 520,360 600,340 L600,420 L0,420Z" fill="${g}"/>`;
+  switch(f.id){
+    case "pesci":return `<path d="M0,370 C150,350 300,390 600,360 L600,420 L0,420Z" fill="${g}"/>`+[[40,90,6],[520,60,9],[300,40,5],[575,220,7],[22,200,5]].map(([x,y,r])=>`<circle cx="${x}" cy="${y}" r="${r}" fill="none" stroke="rgba(255,255,255,.7)" stroke-width="2"/>`).join("")+`<path d="M580,420 q-10,-50 10,-90 q-20,-30 0,-60" stroke="#2F9E6A" stroke-width="8" fill="none" stroke-linecap="round"/>`;
+    case "anfibi":return `<ellipse cx="300" cy="398" rx="320" ry="42" fill="#3D7FA6" opacity=".75"/>`+hills+`<ellipse cx="170" cy="392" rx="40" ry="10" fill="#6CBF5A"/><ellipse cx="420" cy="400" rx="32" ry="8" fill="#6CBF5A"/>`;
+    case "rettili":return `<circle cx="540" cy="60" r="36" fill="#FFD25A"/><path d="M0,370 C140,340 260,380 400,355 C480,342 540,360 600,350 L600,420 L0,420Z" fill="${g}"/>`;
+    case "uccelli":return [[90,70],[260,40],[470,90]].map(([x,y])=>`<g fill="#fff" opacity=".9"><ellipse cx="${x}" cy="${y}" rx="38" ry="16"/><ellipse cx="${x+24}" cy="${y-8}" rx="24" ry="14"/></g>`).join("")+hills;
+    case "mammiferi":return `<circle cx="60" cy="60" r="32" fill="#FFD25A"/>`+hills+`<path d="M592,420 L592,250" stroke="#7A4E2D" stroke-width="14"/><circle cx="596" cy="232" r="40" fill="#3E8E4A"/>`;
+    case "insetti":return hills+[[30,380,"#FF6FA8"],[150,395,"#FFD25A"],[400,392,"#B57BFF"],[575,385,"#FF6FA8"]].map(([x,y,c])=>`<path d="M${x},420 L${x},${y}" stroke="#3E8E4A" stroke-width="4"/><circle cx="${x}" cy="${y}" r="10" fill="${c}"/><circle cx="${x}" cy="${y}" r="4" fill="#FFD25A"/>`).join("");
+  }return hills;
+}
+function pickDistractors(f){
+  const pool=[];
+  FAMS.forEach(o=>{if(o.id!==f.id)o.sp.forEach(s=>pool.push(s.id))});
+  const ex=EXTRAS.map(x=>x.id);
+  const picked=[];
+  if(f.id==="insetti")picked.push(shuffle(ex)[0]);
+  for(const id of shuffle(pool.concat(Math.random()<.5?ex:[]))){if(!picked.includes(id))picked.push(id);if(picked.length===2)break}
+  return picked;
+}
+function renderAsk(prefixIds){
+  if(window.Viewer3D)window.Viewer3D.unmount();
+  const box=$("#askBox");box.innerHTML="";const f=run.f;const pre=prefixIds||[];
+  if(run.phase==="pick"){
+    const s=f.sp[run.step];const qid=(run.step===0?"pick1_":"pickn_")+f.id;
+    const head=document.createElement("div");head.className="askq";head.innerHTML=`<h3>${esc(LINES[qid])}</h3>`;const sb=speakBtn([qid]);head.appendChild(sb);box.appendChild(head);
+    const opts=shuffle([s.id,...pickDistractors(f)]);
+    const grid=document.createElement("div");grid.className="choices";run.tries=0;
+    opts.forEach(id=>{const o=SP[id];const b=document.createElement("button");b.className="choice";
+      b.innerHTML=`<img src="${photo(id)}" alt=""><span class="cap">${esc(o.n)}</span>`;b.setAttribute("aria-label",o.n);
+      b.onclick=()=>onPick(id,b,grid);grid.appendChild(b)});
+    box.appendChild(grid);const fb=document.createElement("div");fb.id="fb";box.appendChild(fb);
+    voice.say(pre.concat([qid]),sb);
+  } else if(run.phase==="look"){
+    const s=f.sp[run.step];
+    const head=document.createElement("div");head.className="askq";head.innerHTML=`<h3>Osserva ${esc(s.d)} in 3D</h3>`;const sb=speakBtn(["look","look_"+s.id]);head.appendChild(sb);box.appendChild(head);
+    const grid=document.createElement("div");grid.className="observe";
+    const facts=factsBlock(s.id,{withCard:false});
+    const tip=document.createElement("p");tip.style.cssText="margin:0;font-weight:800;font-size:1.1rem";tip.textContent="👀 "+s.look;facts.insertBefore(tip,facts.querySelector(".factrow"));
+    const go=document.createElement("button");go.className="btn sun";go.textContent="Sono pronto per la domanda ➡️";go.onclick=()=>{run.phase="quiz";renderAsk()};
+    facts.appendChild(go);
+    grid.append(viewerBlock(s.id),facts);box.appendChild(grid);
+    voice.say(pre.concat(["look","look_"+s.id]),sb);
+  } else if(run.phase==="quiz"){
+    const s=f.sp[run.step];
+    const head=document.createElement("div");head.className="askq";head.innerHTML=`<img src="${photo(s.id)}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover;flex:none"><h3>${esc(s.q)}</h3>`;
+    const sb=speakBtn(["q_"+s.id]);head.appendChild(sb);box.appendChild(head);
+    const grid=document.createElement("div");grid.className="choices";run.tries=0;
+    s.o.forEach(o=>{const b=document.createElement("button");b.className="choice txt";b.innerHTML=`<span class="big">${o[0]}</span><span class="cap">${esc(o[1])}</span>`;b.onclick=()=>onQuiz(o,b,grid,s);grid.appendChild(b)});
+    box.appendChild(grid);const fb=document.createElement("div");fb.id="fb";box.appendChild(fb);
+    voice.say(["q_"+s.id],sb);
+  } else if(run.phase==="done")renderFinish();
+}
+function setFb(ok,msg,extra){const fb=$("#fb");fb.className="feedback "+(ok?"ok":"no");fb.innerHTML=`<span class="fx">${ok?"🎉":"🤔"}</span><div><p>${esc(msg)}</p></div>`;if(extra)fb.querySelector("div").appendChild(extra)}
+function addPts(n,el){run.pts+=n;$("#runPts").textContent=run.pts;plusFx(n,el)}
+function streakHit(ok,el){if(ok){run.streak++;if(run.streak>=3)addPts(5,el)}else run.streak=0;$("#streakPill").hidden=run.streak<2;$("#streakN").textContent=run.streak}
+function onPick(id,btn,grid){
+  const f=run.f,s=f.sp[run.step];
+  if(id===s.id){
+    grid.querySelectorAll("button").forEach(b=>b.disabled=true);btn.classList.add("right");beep("ok");
+    const first=run.tries===0;addPts(first?10:5,btn);streakHit(first,btn);
+    run.revealed=run.step+1;markSeen(s.id);drawScene(true);
+    setFb(true,LINES["right_"+s.id]+" Ora osservalo bene.");
+    voice.say(["right_"+s.id]);
+    setTimeout(()=>{run.phase="look";renderAsk()},1700);
+  } else {
+    run.tries++;run.mistakes++;streakHit(false);beep("no");btn.classList.add("wrong");btn.disabled=true;markSeen(id);
+    setFb(false,LINES["is_"+id]+" "+LINES["not_"+f.id]);voice.say(["is_"+id,"not_"+f.id]);
+  }
+}
+function onQuiz(o,btn,grid,s){
+  if(o[2]){
+    grid.querySelectorAll("button").forEach(b=>b.disabled=true);btn.classList.add("right");beep("ok");
+    const first=run.tries===0;addPts(first?15:5,btn);streakHit(first,btn);
+    const last=run.step===run.f.sp.length-1;
+    const next=document.createElement("button");next.className="btn sun";next.style.marginTop="10px";next.textContent=last?"Fine del sentiero! 🏁":"Avanti sul sentiero ➡️";
+    next.onclick=()=>{if(last)run.phase="done";else{run.step++;run.phase="pick"}renderAsk()};
+    setFb(true,LINES["ok_"+s.id],next);voice.say(["ok_"+s.id]);next.focus({preventScroll:true});
+  } else {
+    run.tries++;run.mistakes++;streakHit(false);beep("no");btn.classList.add("wrong");btn.disabled=true;
+    setFb(false,LINES.noquiz);voice.say(["noquiz"]);
+  }
+}
+function renderFinish(){
+  const f=run.f,m=run.mistakes,stars=m<=1?3:m<=3?2:1;
+  addPts(50+(stars===3?20:0));
+  const prev=state.profile.best[f.id];const improved=!prev||run.pts>prev.score||stars>prev.stars;
+  if(improved)state.profile.best[f.id]={score:Math.max(run.pts,prev?prev.score:0),stars:Math.max(stars,prev?prev.stars:0)};
+  saveProfile();renderMe();beep("win");confetti(f.color);
+  const box=$("#askBox");box.innerHTML="";const d=document.createElement("div");d.className="finish";
+  d.innerHTML=`<div class="big-stars" aria-label="${stars} stelle su 3"><span class="stars">${"★".repeat(stars)}</span><span style="opacity:.25">${"★".repeat(3-stars)}</span></div>
+   <h2>Sentiero completato!</h2>
+   <div class="chain">${f.sp.map((s,i)=>`${i?"<i>→</i>":""}<img src="${photo(s.id)}" alt="${esc(s.n)}">`).join("")}</div>
+   <p style="margin:0"><b>${run.pts} punti</b> ${prev&&!improved?`<span class="muted">(il tuo record resta ${prev.score})</span>`:improved&&prev?"· nuovo record!":""}</p>
+   <p class="muted" style="margin:0">Cosa hanno in comune ${f.art} ${esc(f.name.toLowerCase())}?</p>
+   <ul class="traits">${f.traits.map(t=>`<li><span>${t[0]}</span><span>${esc(t[1])}</span></li>`).join("")}</ul>
+   <div class="row" style="justify-content:center"><button class="btn" id="finMap">🌳 Torna all'albero</button><button class="btn alt" id="finAlb">🃏 Apri l'album</button><button class="btn alt" id="finAgain">🔁 Rifai</button></div>`;
+  box.appendChild(d);$("#finMap").onclick=()=>show("home");$("#finAlb").onclick=()=>show("album");$("#finAgain").onclick=()=>startTrail(f.id);
+  voice.say(["end_"+f.id]);
+}
+function confetti(color){
+  if(matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+  const c=document.createElement("canvas");c.width=innerWidth;c.height=innerHeight;c.style.cssText="position:fixed;inset:0;pointer-events:none;z-index:70";document.body.appendChild(c);
+  const x=c.getContext("2d");const cols=[color,"#FFC233","#2E8F60","#D9503B","#3A72C9"];
+  const ps=Array.from({length:120},()=>({x:innerWidth/2,y:innerHeight/3,vx:(Math.random()-.5)*12,vy:Math.random()*-12-3,r:Math.random()*6+4,c:cols[Math.floor(Math.random()*cols.length)],a:Math.random()*6}));
+  let t=0;(function f(){x.clearRect(0,0,c.width,c.height);ps.forEach(p=>{p.vy+=.35;p.x+=p.vx;p.y+=p.vy;p.a+=.2;x.fillStyle=p.c;x.save();x.translate(p.x,p.y);x.rotate(p.a);x.fillRect(-p.r/2,-p.r/4,p.r,p.r/2);x.restore()});if(++t<110)requestAnimationFrame(f);else c.remove()})();
+}
+
+/* ALBUM */
+function renderAlbum(){
+  $("#albCount").textContent=`${cardsCount()} / ${ALL_IDS.length} carte`;
+  const body=$("#albBody");body.innerHTML="";
+  const groups=FAMS.map(f=>({title:f.name,color:f.color,ids:f.sp.map(s=>s.id)})).concat([{title:"Invertebrati che non sono insetti",color:"#6B5B95",ids:EXTRAS.map(x=>x.id)}]);
+  groups.forEach(g=>{const sec=document.createElement("section");sec.className="albgroup";
+    sec.innerHTML=`<h3><span style="width:14px;height:14px;border-radius:50%;background:${g.color};display:inline-block"></span>${esc(g.title)}</h3>`;
+    const grid=document.createElement("div");grid.className="albgrid";
+    g.ids.forEach(id=>{const s=SP[id];const got=!!state.profile.seen[id];const b=document.createElement("button");b.className="acard"+(got?"":" locked");
+      b.innerHTML=`<img src="${photo(id)}" alt=""><b>${got?esc(s.n):"???"}</b>`;b.setAttribute("aria-label",got?s.n:"Carta da scoprire");
+      b.onclick=()=>{if(got)openCard(id);else toast("Trova questo animale sul sentiero per sbloccare la carta!")};grid.appendChild(b)});
+    sec.appendChild(grid);body.appendChild(sec)});
+  if(cardsCount()===0)voice.say(["album"]);
+}
+
+/* LEADERBOARD (asynchronous, scoped to one league) */
+let boardTab=null;
+$("#boardRefresh").onclick=()=>renderBoard();
+async function renderBoard(){
+  const body=$("#boardBody");body.innerHTML="";
+  body.insertAdjacentHTML("beforeend",`<div class="row"><span class="pill">${esc(state.profile.avatar)} ${esc(state.profile.nick)}</span><span class="pill score">⭐ ${total()} punti</span><span class="pill">★ ${starsTotal()} / 18 stelle</span><span class="pill">🃏 ${cardsCount()} / ${ALL_IDS.length} carte</span></div>`);
+  const empty=h=>body.insertAdjacentHTML("beforeend",`<div class="empty">${h}</div>`);
+  if(!state.settings.multiplayer){empty("👨‍👩‍👧 Le classifiche con gli amici sono spente.<br>Chiedi a mamma o papà di attivarle nell'Area genitori 🔒");return}
+  if(!Net.ok){empty("Le classifiche online non sono ancora collegate.<br>Un genitore deve completare l'installazione (file ISTRUZIONI).");return}
+  if(!navigator.onLine){empty("📡 Serve internet per vedere la classifica.<br>Intanto puoi giocare: i punti si aggiornano appena torni online.");return}
+  const wait=document.createElement("div");wait.className="muted";wait.textContent="Carico la classifica…";body.appendChild(wait);
+  try{
+    const mine=await Net.rpc("sn_my_leagues");wait.remove();
+    if(!mine.length){empty("Non sei ancora in nessuna classifica.<br>Un genitore può crearne una o unirsi con un codice nell'Area genitori 🔒");return}
+    if(!boardTab||!mine.some(l=>l.code===boardTab))boardTab=mine[0].code;
+    const tabs=document.createElement("div");tabs.className="tabs";tabs.setAttribute("role","tablist");
+    mine.forEach(l=>{const t=document.createElement("button");t.className="tab";t.setAttribute("role","tab");t.setAttribute("aria-selected",String(l.code===boardTab));t.textContent=l.name;t.onclick=()=>{boardTab=l.code;renderBoard()};tabs.appendChild(t)});
+    body.appendChild(tabs);
+    const b=await Net.rpc("sn_board",{p_code:boardTab});
+    if(!b){empty("Questa classifica non esiste più.");return}
+    if(b.status==="pending"){empty(`⏳ In attesa che il genitore che ha creato “${esc(b.name)}” approvi la richiesta.`);return}
+    if(b.status==="blocked"){empty(`La richiesta per “${esc(b.name)}” non è stata approvata.`);return}
+    const ol=document.createElement("ol");ol.className="rank";const medals=["🥇","🥈","🥉"];
+    b.players.forEach((p,i)=>{const li=document.createElement("li");if(p.me)li.className="you";
+      li.innerHTML=`<span class="pos">${medals[i]||i+1}</span><span class="av"></span><span class="nm"><span class="n"></span><small>★ ${p.stars|0} · 🃏 ${p.cards|0} carte${p.me?" · sei tu!":""}</small></span><span class="pts">${p.total|0}</span>`;
+      li.querySelector(".av").textContent=AVATARS.includes(p.avatar)?p.avatar:"🐾";li.querySelector(".n").textContent=String(p.nick||"Esploratore").slice(0,24);ol.appendChild(li)});
+    body.appendChild(ol);
+    body.insertAdjacentHTML("beforeend",`<p class="note">Ognuno gioca quando vuole: qui ci sono i record dei ${b.players.length} esploratori di “${esc(b.name)}”.</p>`);
+  }catch(e){wait.textContent=Net.explain(e)}
+}
+
+/* PARENTS AREA */
+async function hashPin(pin){let salt=lsGet("sn_salt",null);if(!salt){salt=Math.random().toString(36).slice(2)+Date.now().toString(36);lsSet("sn_salt",salt)}const data=new TextEncoder().encode("sentieri:"+salt+":"+pin);try{const h=await crypto.subtle.digest("SHA-256",data);return Array.from(new Uint8Array(h)).map(b=>b.toString(16).padStart(2,"0")).join("")}catch(e){return "p"+pin}}
+const NUM=["zero","uno","due","tre","quattro","cinque","sei","sette","otto","nove"];
+function renderParent(){
+  const v=$("#vParent");v.innerHTML="";
+  if(!state.parentOk){
+    const a=6+Math.floor(Math.random()*4),b=3+Math.floor(Math.random()*7),hasPin=!!state.settings.pinHash;
+    v.innerHTML=`<div class="gate"><h2>🔒 Area genitori</h2><p class="muted">Quest'area serve agli adulti per gestire classifiche, amici, voce e tempo di gioco.</p>
+      <label class="field">Quanto fa ${NUM[a]} per ${NUM[b]}? (in cifre)<input type="number" id="gateAns" inputmode="numeric" autocomplete="off"></label>
+      <label class="field">${hasPin?"PIN genitore":"Scegli un PIN genitore (da 4 a 8 cifre)"}<input type="password" id="gatePin" inputmode="numeric" maxlength="8" autocomplete="off"></label>
+      <div class="row"><button class="btn" id="gateGo">Entra</button><button class="btn alt" id="gateBack">Torna al gioco</button></div><p class="err" id="gateErr" hidden></p>
+      <p class="note"><a href="#" id="toCredits" style="color:var(--leaf);font-weight:800">Crediti: autori delle foto, dei modelli 3D e della voce</a></p></div>`;
+    $("#gateBack").onclick=()=>show("home");
+    $("#toCredits").onclick=e=>{e.preventDefault();show("credits")};
+    $("#gateGo").onclick=async()=>{const err=$("#gateErr");err.hidden=true;
+      if(parseInt($("#gateAns").value,10)!==a*b){err.textContent="Risposta non corretta.";err.hidden=false;return}
+      const pin=$("#gatePin").value.trim();if(!/^\d{4,8}$/.test(pin)){err.textContent="Il PIN deve avere da 4 a 8 cifre.";err.hidden=false;return}
+      const h=await hashPin(pin);
+      if(hasPin&&h!==state.settings.pinHash){err.textContent="PIN errato.";err.hidden=false;return}
+      if(!hasPin){state.settings.pinHash=h;saveSettings()}
+      state.parentOk=true;renderParent()};
+    return;
+  }
+  const s=state.settings,p=state.profile,lim=s.limit|0,used=Math.floor(playLog().s/60);
+  v.innerHTML=`<div class="row" style="justify-content:space-between"><h2>👨‍👩‍👧 Area genitori</h2><button class="btn alt" id="parExit">Chiudi e torna al gioco</button></div>
+  <section><h3>Profilo pubblico del bambino</h3><p class="note">In classifica compaiono solo questo soprannome e l'avatar. Niente nomi veri, foto o messaggi.</p>
+    <div class="row"><span class="pill" style="font-size:1.1rem"><span id="pAv"></span> <span id="pNick"></span></span><button class="btn alt" id="pRoll">🎲 Altro soprannome</button></div><div class="avatars" id="pAvs"></div></section>
+  <section><h3>Voce e suoni</h3>
+    <label class="switch"><input type="checkbox" id="sVoice" ${s.voice?"checked":""}> Voce narrante (legge domande, risposte e schede)</label>
+    <div class="row"><button class="btn alt" id="sTest">🔊 Ascolta la voce</button></div>
+    <label class="switch"><input type="checkbox" id="sSound" ${s.sound?"checked":""}> Effetti sonori</label></section>
+  <section><h3>Tempo di gioco</h3>
+    <label class="field">Limite giornaliero<select id="sLimit">${[0,15,20,30,45,60].map(m=>`<option value="${m}" ${m===lim?"selected":""}>${m?m+" minuti":"Nessun limite"}</option>`).join("")}</select></label>
+    <p class="note">Oggi: ${used} minuti di gioco.</p><div class="row"><button class="btn alt" id="sReset">Azzera il tempo di oggi</button></div></section>
+  <section><h3>Classifiche con amici</h3>
+    <label class="switch"><input type="checkbox" id="sMulti" ${s.multiplayer?"checked":""}> Partecipa alle classifiche</label>
+    <p class="note">Le classifiche non sono in tempo reale e non c'è chat: ogni bambino gioca per conto suo e il suo record compare solo nelle classifiche approvate da voi. Per entrare servono il codice di invito e l'approvazione del genitore che ha creato la classifica.</p>
+    <div id="mpArea"></div></section>
+  <section><h3>App su questo dispositivo</h3><div id="installArea"></div>
+    <div class="row"><button class="btn alt" id="offlineBtn">⬇️ Scarica i modelli 3D per giocare senza internet</button></div><p class="note" id="offlineNote"></p></section>
+  <section><h3>Progressi</h3><div class="row"><button class="btn danger" id="sWipe">Ricomincia da zero</button><span id="wipeConfirm" class="row"></span></div></section>
+  <section><h3>PIN</h3><div class="row"><input type="password" id="newPin" inputmode="numeric" maxlength="8" placeholder="Nuovo PIN"><button class="btn alt" id="pinSave">Cambia PIN</button></div></section>
+  <section><h3>Crediti</h3><div class="row"><button class="btn alt" id="pCred">Autori di foto, modelli 3D e voce</button></div></section>`;
+  $("#pAv").textContent=p.avatar;$("#pNick").textContent=p.nick;
+  $("#parExit").onclick=()=>{state.parentOk=false;show("home")};
+  $("#pCred").onclick=()=>show("credits");
+  $("#pRoll").onclick=()=>{p.nick=randomNick();$("#pNick").textContent=p.nick;saveProfile();renderMe()};
+  const avs=$("#pAvs");AVATARS.forEach(a=>{const b=document.createElement("button");b.textContent=a;b.setAttribute("aria-pressed",String(a===p.avatar));b.onclick=()=>{p.avatar=a;$("#pAv").textContent=a;avs.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));saveProfile();renderMe()};avs.appendChild(b)});
+  $("#sVoice").onchange=e=>{s.voice=e.target.checked;if(!s.voice)voice.stop();saveSettings()};
+  $("#sTest").onclick=e=>{const was=s.voice;s.voice=true;voice.say(["welcome"],e.currentTarget);s.voice=was};
+  $("#sSound").onchange=e=>{s.sound=e.target.checked;saveSettings()};
+  $("#sLimit").onchange=e=>{s.limit=parseInt(e.target.value,10)||0;saveSettings();toast("Limite salvato")};
+  $("#sReset").onclick=()=>{lsSet("sn_time",{d:today(),s:0});toast("Tempo di oggi azzerato");renderParent()};
+  $("#sMulti").onchange=e=>{s.multiplayer=e.target.checked;saveSettings();syncProfile().catch(()=>{});renderMp()};renderAppArea();
+  $("#sWipe").onclick=()=>{const c=$("#wipeConfirm");c.innerHTML="";const y=document.createElement("button");y.className="btn danger";y.textContent="Sì, cancella punti e album";y.onclick=()=>{p.best={};p.seen={};saveProfile();renderMe();toast("Progressi cancellati");c.innerHTML=""};const n=document.createElement("button");n.className="btn alt";n.textContent="Annulla";n.onclick=()=>c.innerHTML="";c.append(y,n)};
+  $("#pinSave").onclick=async()=>{const v2=$("#newPin").value.trim();if(!/^\d{4,8}$/.test(v2)){toast("Il PIN deve avere da 4 a 8 cifre");return}s.pinHash=await hashPin(v2);saveSettings();$("#newPin").value="";toast("PIN cambiato")};
+  renderMp();
+}
+async function renderMp(){
+  const a=$("#mpArea");if(!a)return;a.innerHTML="";
+  if(!state.settings.multiplayer)return;
+  if(!Net.ok){a.innerHTML=`<p class="err">Le classifiche online non sono ancora collegate a un server. Seguite il file ISTRUZIONI (parte “Classifica online”).</p>`;return}
+  const p=state.profile;
+  const own=document.createElement("div");own.style.cssText="display:flex;flex-direction:column;gap:10px";a.appendChild(own);
+  const join=document.createElement("div");join.style.cssText="display:flex;flex-direction:column;gap:10px;margin-top:8px";a.appendChild(join);
+  const wipe=document.createElement("div");wipe.style.cssText="margin-top:10px";a.appendChild(wipe);
+  own.innerHTML=`<p class="muted">Carico…</p>`;
+  let lg=null,mine=[];
+  try{await syncProfile();[lg,mine]=await Promise.all([Net.rpc("sn_my_league"),Net.rpc("sn_my_leagues")])}
+  catch(e){own.innerHTML="";const er=document.createElement("p");er.className="err";er.textContent=Net.explain(e);own.appendChild(er);return}
+  own.innerHTML="";
+  const act=async(fn,args,msg)=>{try{await Net.rpc(fn,args);if(msg)toast(msg);renderMp()}catch(e){toast(Net.explain(e))}};
+  if(!lg){
+    own.innerHTML=`<b>Crea la classifica della vostra famiglia</b><div class="row"><input type="text" id="lgName" maxlength="24" placeholder="Es. Amici della 1ª B"><button class="btn" id="lgCreate">Crea classifica</button></div>`;
+    $("#lgCreate").onclick=()=>act("sn_create_league",{p_name:($("#lgName").value.trim()||"Classifica di "+p.nick).slice(0,24)},"Classifica creata");
+  } else {
+    own.innerHTML=`<b>La vostra classifica: <span id="lgN"></span></b><div class="row"><span class="code" id="lgCode"></span><button class="btn alt" id="lgCopy">📋 Copia codice</button></div>
+      <p class="note">Date il codice solo ai genitori che conoscete. Le loro richieste compaiono qui sotto e restano fuori finché non le approvate.</p><div id="lgReq"></div><div id="lgMem"></div>`;
+    $("#lgN").textContent=lg.name;$("#lgCode").textContent=lg.code;
+    $("#lgCopy").onclick=()=>{navigator.clipboard.writeText(lg.code).then(()=>toast("Codice copiato"),()=>{const r=document.createRange();r.selectNodeContents($("#lgCode"));const sel=getSelection();sel.removeAllRanges();sel.addRange(r);toast("Codice selezionato: copialo")})};
+    const rq=$("#lgReq"),mm=$("#lgMem");
+    const row=x=>{const r=document.createElement("div");r.className="req";r.innerHTML=`<span class="av"></span><b></b>`;r.querySelector(".av").textContent=AVATARS.includes(x.avatar)?x.avatar:"🐾";r.querySelector("b").textContent=String(x.nick||"").slice(0,24);return r};
+    rq.innerHTML=`<b>Richieste in attesa (${lg.pending.length})</b>`;if(!lg.pending.length)rq.insertAdjacentHTML("beforeend",`<p class="note">Nessuna richiesta.</p>`);
+    lg.pending.forEach(x=>{const r=row(x);const ok=document.createElement("button");ok.className="btn";ok.textContent="Approva";ok.onclick=()=>act("sn_set_member",{p_player:x.id,p_status:"approved"},"Approvato");
+      const no=document.createElement("button");no.className="btn alt";no.textContent="Rifiuta";no.onclick=()=>act("sn_set_member",{p_player:x.id,p_status:"blocked"},"Richiesta rifiutata");r.append(ok,no);rq.appendChild(r)});
+    mm.innerHTML=`<b>Membri (${lg.members.length})</b>`;
+    lg.members.forEach(x=>{const r=row(x);const rm=document.createElement("button");rm.className="btn alt";rm.textContent="Rimuovi";rm.onclick=()=>act("sn_set_member",{p_player:x.id,p_status:"blocked"},"Rimosso");r.appendChild(rm);mm.appendChild(r)});
+  }
+  join.innerHTML=`<b>Unisciti alla classifica di un'altra famiglia</b><div class="row"><input type="text" id="joinCode" maxlength="6" placeholder="CODICE" style="text-transform:uppercase;letter-spacing:.2em;width:11ch"><button class="btn" id="joinGo">Invia richiesta</button></div><div id="joinList" style="display:flex;flex-direction:column;gap:8px"></div>`;
+  $("#joinGo").onclick=async()=>{const c=$("#joinCode").value.trim().toUpperCase();if(!/^[A-Z0-9]{6}$/.test(c)){toast("Il codice ha 6 caratteri");return}
+    try{const l=await Net.rpc("sn_join",{p_code:c});if(!l){toast("Nessuna classifica con questo codice");return}
+      toast(l.status==="owner"?"È la vostra classifica":l.status==="blocked"?"Questa richiesta non è stata approvata":"Richiesta inviata a “"+l.name+"”");renderMp()}catch(e){toast(Net.explain(e))}};
+  const jl=$("#joinList");
+  mine.filter(l=>l.status!=="owner").forEach(l=>{const r=document.createElement("div");r.className="req";
+    const st=l.status==="approved"?"✅ dentro":l.status==="blocked"?"🚫 non approvata":"⏳ in attesa";
+    r.innerHTML=`<b></b><span class="note">${st}</span>`;r.querySelector("b").textContent=l.name;
+    const lv=document.createElement("button");lv.className="btn alt";lv.textContent="Esci";lv.onclick=()=>act("sn_leave",{p_code:l.code},"Uscito dalla classifica");r.appendChild(lv);jl.appendChild(r)});
+  wipe.innerHTML=`<button class="btn danger" id="netWipe">Cancella i dati online di questo dispositivo</button><span id="netWipeC" class="row"></span>`;
+  $("#netWipe").onclick=()=>{const c=$("#netWipeC");c.innerHTML="";const y=document.createElement("button");y.className="btn danger";y.textContent="Sì, cancella soprannome, punteggi online e classifica creata";
+    y.onclick=async()=>{try{await Net.rpc("sn_delete_me");state.settings.multiplayer=false;saveSettings();toast("Dati online cancellati");renderParent()}catch(e){toast(Net.explain(e))}};
+    const n=document.createElement("button");n.className="btn alt";n.textContent="Annulla";n.onclick=()=>c.innerHTML="";c.append(y,n)};
+}
+
+/* APP: install button and offline download of the 3D models */
+let installEvt=null;
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;renderAppArea()});
+window.addEventListener("appinstalled",()=>{installEvt=null;toast("App installata");renderAppArea()});
+const standalone=()=>matchMedia("(display-mode: standalone)").matches||navigator.standalone===true;
+async function modelsCached(){try{const ks=await caches.keys();let n=0;for(const k of ks.filter(k=>k.startsWith("sn-models-"))){n+=(await (await caches.open(k)).keys()).length}return Math.min(n,ALL_IDS.length)}catch(e){return 0}}
+async function renderAppArea(){
+  const a=$("#installArea");if(!a)return;
+  const ios=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+  if(standalone())a.innerHTML=`<p class="note">✅ Sentieri della Natura è installata su questo dispositivo.</p>`;
+  else if(installEvt){a.innerHTML=`<div class="row"><button class="btn" id="installBtn">📲 Installa l'app</button></div><p class="note">L'icona comparirà nella schermata Home, come le altre app.</p>`;
+    $("#installBtn").onclick=async()=>{const e=installEvt;installEvt=null;e.prompt();try{await e.userChoice}catch(_){}renderAppArea()}}
+  else if(ios)a.innerHTML=`<p class="note">Per installarla su iPhone o iPad: apri questa pagina con Safari, tocca il pulsante <b>Condividi</b> (il quadrato con la freccia) e scegli <b>Aggiungi alla schermata Home</b>.</p>`;
+  else a.innerHTML=`<p class="note">Per installarla: apri il menu del browser e scegli <b>Installa app</b> o <b>Aggiungi a schermata Home</b>.</p>`;
+  const note=$("#offlineNote"),btn=$("#offlineBtn");if(!note||!btn)return;
+  const n=await modelsCached();
+  note.textContent=n>=ALL_IDS.length?"✅ Tutti i "+ALL_IDS.length+" modelli 3D sono salvati: il gioco funziona anche senza internet.":`Foto e voce funzionano già senza internet. Modelli 3D salvati: ${n} su ${ALL_IDS.length} (circa 40 MB in tutto; meglio con il Wi-Fi).`;
+  btn.hidden=n>=ALL_IDS.length;
+  btn.onclick=async()=>{btn.disabled=true;try{if(navigator.storage&&navigator.storage.persist)await navigator.storage.persist()}catch(e){}
+    let done=0,fail=0;for(const id of ALL_IDS){try{const r=await fetch(model(id));if(!r.ok)throw 0;await r.arrayBuffer()}catch(e){fail++}done++;note.textContent=`Scarico i modelli 3D… ${done} su ${ALL_IDS.length}`}
+    btn.disabled=false;if(fail)toast("Alcuni modelli non sono stati scaricati: riprova con internet");renderAppArea()};
+}
+
+/* CREDITS */
+function renderCredits(){
+  const v=$("#vCredits");
+  const rows=ALL_IDS.map(id=>{const c=DATA.credits[id];const s=SP[id];return `<tr><td><b>${esc(s.n)}</b><br><i>${esc(s.sci)}</i></td>
+    <td>${c?`<a href="${esc(c.photo.page)}" target="_blank" rel="noopener">${esc(c.photo.title)}</a><br>${esc(c.photo.artist)} · ${esc(c.photo.license)}`:""}</td>
+    <td>${c?`<a href="${esc(c.model.url)}" target="_blank" rel="noopener">${esc(c.model.name)}</a><br>${esc(c.model.user)} · ${esc(c.model.license)}`:""}</td></tr>`}).join("");
+  v.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="font-size:1.5rem">Crediti</h2><button class="btn alt" id="credBack">Indietro</button></div>
+   <p class="muted">Le foto vengono da iNaturalist, i modelli 3D da Sketchfab tramite l'archivio Objaverse. Sono usati secondo le loro licenze libere; alcuni modelli sono stati ridotti per caricarsi più in fretta.</p>
+   <p class="muted">Voce narrante: sintesi vocale neurale Chatterbox Multilingual di Resemble AI (licenza MIT), con timbro di riferimento dalla voce italiana “Paola” di Piper. Visualizzatore 3D: three.js (licenza MIT). Caratteri: Baloo 2 e Nunito (SIL Open Font License).</p>
+   <div class="tw"><table><thead><tr><th>Animale</th><th>Foto</th><th>Modello 3D</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  $("#credBack").onclick=()=>show(state.parentOk?"parent":"home");
+}
+
+/* boot */
+renderMe();show("home");
+document.addEventListener("pointerdown",()=>{if(!welcomed&&state.view==="home"){welcomed=true;voice.say(["welcome"])}},{once:true});
+if("serviceWorker" in navigator&&location.protocol!=="file:")addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{}));
+addEventListener("online",()=>{syncProfile().catch(()=>{});if(state.view==="board")renderBoard()});
+if(state.settings.multiplayer)syncProfile().catch(()=>{});
+</script>
+
+</html>
