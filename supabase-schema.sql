@@ -82,8 +82,8 @@ begin
   if not public.sn_nick_ok(p_nick) then raise exception 'nickname not allowed' using errcode = '22023'; end if;
   if not public.sn_avatar_ok(p_avatar) then raise exception 'avatar not allowed' using errcode = '22023'; end if;
   insert into public.sn_players as p (id, nick, avatar, total, stars, cards, visible, updated_at)
-  values (me, p_nick, p_avatar, least(greatest(coalesce(p_total,0),0),2400), least(greatest(coalesce(p_stars,0),0),18),
-          least(greatest(coalesce(p_cards,0),0),27), coalesce(p_visible,true), now())
+  values (me, p_nick, p_avatar, least(greatest(coalesce(p_total,0),0),2400), least(greatest(coalesce(p_stars,0),0),21),
+          least(greatest(coalesce(p_cards,0),0),30), coalesce(p_visible,true), now())
   on conflict (id) do update set nick = excluded.nick, avatar = excluded.avatar, total = excluded.total,
      stars = excluded.stars, cards = excluded.cards, visible = excluded.visible, updated_at = now();
 end $$;
